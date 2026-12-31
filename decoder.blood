@@ -1,0 +1,1314 @@
+/// Streaming zero-AST JSON + single-pass VLQ `mappings` decoder for ECMA-426 / Source Map v3
+/// and Indexed Source Maps (`sections`).
+///
+/// Key optimizations:
+/// - Zero intermediate JSON AST allocation: streams fields directly into typed structures.
+/// - Zero-copy `mappings` scan: when the JSON `"mappings"` string contains no `\` escapes
+///   (99.99%+ of real source maps), decodes VLQ segments directly from the input byte slice.
+/// - Inline 1-byte/2-byte Base64 VLQ fast path with `B64_DECODE: [i8; 256]`.
+/// - Tracks monotonic `(dst_line, dst_col)` order during decode to skip sorting on already-sorted maps.
+namespace sourcemap
+
+priv const MAX_JSON_DEPTH: u32 = 64u32
+
+@inline
+priv fn is_junk_json_byte(b: u8) -> bool {
+    b == 41u8 || b == 93u8 || b == 125u8 || b == 39u8
+}
+
+/// Strips an optional ECMA-426 / Google anti-XSSI prefix (`)]}'\n` or `)]}...\r\n`) from `input`.
+///
+/// Matches `getsentry/rust-sourcemap::decoder::strip_junk_header`.
+pub fn strip_junk_header(input: [u8]) -> [u8] from { input } fails { SourceMapError } {
+    let n: u64 = input.len()
+    if n == 0u64 || !is_junk_json_byte(input[0]) {
+        return input
+    }
+    let need_nl: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = input[i]
+        if need_nl {
+            if b != 10u8 {
+                fail .InvalidHeader { offset: i }
+            }
+            return input[i..n]
+        } else if is_junk_json_byte(b) {
+            i += 1u64
+        } else if b == 13u8 {
+            need_nl = true
+            i += 1u64
+        } else if b == 10u8 {
+            return input[i..n]
+        } else {
+            i += 1u64
+        }
+    }
+    if need_nl {
+        fail .InvalidHeader { offset: n }
+    }
+    input[n..n]
+}
+
+@inline(always)
+priv fn sat_add_signed_u32(base: u32, delta: i32) -> u32 {
+    if delta >= 0i32 {
+        let sum: u64 = base.to_u64() + delta.to_u64()
+        if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
+    } else {
+        let neg: u64 = if delta == std.i32.MIN {
+            2147483648u64
+        } else {
+            (0i32 - delta).to_u64()
+        }
+        if neg >= base.to_u64() { 0u32 } else { (base.to_u64() - neg).to_u32() }
+    }
+}
+
+/// Decodes a single-line range mapping index (6-bit Base64 LSB-first bitfield) into `bits`.
+priv fn decode_rmi_line(rmi: [u8], start: u64, end: u64, mut bits: Vec<u8>) fails { SourceMapError } {
+    bits.clear()
+    let i: u64 = start
+    while i < end {
+        let b: u8 = rmi[i]
+        let d: i8 = B64_DECODE[b.to_u64()]
+        if d < 0i8 {
+            fail .InvalidBase64 { byte: b, offset: i }
+        }
+        bits.push(d.to_u8())
+        i += 1u64
+    }
+}
+
+@inline
+priv fn rmi_bit_is_set(bits: [u8], seg_idx: u32) -> bool {
+    let char_idx: u64 = (seg_idx / 6u32).to_u64()
+    if char_idx >= bits.len() {
+        return false
+    }
+    let bit_in_char: u8 = (seg_idx % 6u32).to_u8()
+    ((bits[char_idx] >> bit_in_char) & 1u8) != 0u8
+}
+
+/// Decodes a raw `mappings` byte slice into `RawToken`s in a single pass.
+///
+/// Returns `(tokens, already_sorted)`.
+priv fn decode_mappings_bytes(
+    mappings: [u8],
+    range_mappings: [u8],
+    num_sources: u32,
+    num_names: u32,
+) -> (Vec<RawToken>, bool) fails { SourceMapError } {
+    let m_len: u64 = mappings.len()
+    let est: u64 = (m_len >> 2u64) + 16u64
+    let tokens: Vec<RawToken> = Vec.with_capacity<RawToken>(est)
+
+    let has_rmi: bool = range_mappings.len() > 0u64
+    let rmi_len: u64 = range_mappings.len()
+    let rmi_pos: u64 = 0u64
+    let rmi_bits: Vec<u8> = []
+    if has_rmi {
+        let rmi_end: u64 = rmi_pos
+        while rmi_end < rmi_len && range_mappings[rmi_end] != 59u8 {
+            rmi_end += 1u64
+        }
+        decode_rmi_line(range_mappings, rmi_pos, rmi_end, mut rmi_bits)?
+        rmi_pos = if rmi_end < rmi_len { rmi_end + 1u64 } else { rmi_len }
+    }
+
+    let dst_line: u32 = 0u32
+    let dst_col: u32 = 0u32
+    let running_src_id: u32 = 0u32
+    let running_src_line: u32 = 0u32
+    let running_src_col: u32 = 0u32
+    let running_name_id: u32 = 0u32
+
+    let sorted: bool = true
+    let has_prev: bool = false
+    let prev_line: u32 = 0u32
+    let prev_col: u32 = 0u32
+    let line_seg_idx: u32 = 0u32
+
+    let pos: u64 = 0u64
+    while pos < m_len {
+        let b: u8 = mappings[pos]
+        if b == 59u8 {
+            // ';' advances destination line and resets destination column
+            dst_line += 1u32
+            dst_col = 0u32
+            line_seg_idx = 0u32
+            pos += 1u64
+            if has_rmi {
+                let rmi_end: u64 = rmi_pos
+                while rmi_end < rmi_len && range_mappings[rmi_end] != 59u8 {
+                    rmi_end += 1u64
+                }
+                decode_rmi_line(range_mappings, rmi_pos, rmi_end, mut rmi_bits)?
+                rmi_pos = if rmi_end < rmi_len { rmi_end + 1u64 } else { rmi_len }
+            }
+            continue
+        }
+        if b == 44u8 {
+            // Empty segment before ','
+            line_seg_idx += 1u32
+            pos += 1u64
+            continue
+        }
+
+        // Field 0 (required): dst_col delta
+        let d0: i8 = B64_DECODE[b.to_u64()]
+        let col_delta: i32 = if d0 >= 0i8 && (d0.to_u32() & 32u32) == 0u32 {
+            pos += 1u64
+            vlq_unsigned_to_i32(d0.to_u32())
+        } else {
+            let dec: VlqDecoded32 = decode_vlq_i32(mappings, pos)?
+            pos = dec.next
+            dec.value
+        }
+        dst_col = sat_add_signed_u32(dst_col, col_delta)
+
+        let cur_src_id: u32 = NO_ID
+        let cur_src_line: u32 = NO_ID
+        let cur_src_col: u32 = NO_ID
+        let cur_name_id: u32 = NO_ID
+
+        if pos < m_len && mappings[pos] != 44u8 && mappings[pos] != 59u8 {
+            // Field 1: src_id delta
+            let b1: u8 = mappings[pos]
+            let d1: i8 = B64_DECODE[b1.to_u64()]
+            let src_delta: i32 = if d1 >= 0i8 && (d1.to_u32() & 32u32) == 0u32 {
+                pos += 1u64
+                vlq_unsigned_to_i32(d1.to_u32())
+            } else {
+                let dec: VlqDecoded32 = decode_vlq_i32(mappings, pos)?
+                pos = dec.next
+                dec.value
+            }
+            running_src_id = sat_add_signed_u32(running_src_id, src_delta)
+
+            // Field 2 (required when field 1 is present): src_line delta
+            if pos >= m_len || mappings[pos] == 44u8 || mappings[pos] == 59u8 {
+                fail .BadSegmentSize { count: 2u32 }
+            }
+            let b2: u8 = mappings[pos]
+            let d2: i8 = B64_DECODE[b2.to_u64()]
+            let sl_delta: i32 = if d2 >= 0i8 && (d2.to_u32() & 32u32) == 0u32 {
+                pos += 1u64
+                vlq_unsigned_to_i32(d2.to_u32())
+            } else {
+                let dec: VlqDecoded32 = decode_vlq_i32(mappings, pos)?
+                pos = dec.next
+                dec.value
+            }
+            running_src_line = sat_add_signed_u32(running_src_line, sl_delta)
+
+            // Field 3 (required when field 1 is present): src_col delta
+            if pos >= m_len || mappings[pos] == 44u8 || mappings[pos] == 59u8 {
+                fail .BadSegmentSize { count: 3u32 }
+            }
+            let b3: u8 = mappings[pos]
+            let d3: i8 = B64_DECODE[b3.to_u64()]
+            let sc_delta: i32 = if d3 >= 0i8 && (d3.to_u32() & 32u32) == 0u32 {
+                pos += 1u64
+                vlq_unsigned_to_i32(d3.to_u32())
+            } else {
+                let dec: VlqDecoded32 = decode_vlq_i32(mappings, pos)?
+                pos = dec.next
+                dec.value
+            }
+            running_src_col = sat_add_signed_u32(running_src_col, sc_delta)
+
+            if running_src_id >= num_sources {
+                fail .BadSourceReference { id: running_src_id }
+            }
+            cur_src_id = running_src_id
+            cur_src_line = running_src_line
+            cur_src_col = running_src_col
+
+            // Optional field 4: name_id delta
+            if pos < m_len && mappings[pos] != 44u8 && mappings[pos] != 59u8 {
+                let b4: u8 = mappings[pos]
+                let d4: i8 = B64_DECODE[b4.to_u64()]
+                let name_delta: i32 = if d4 >= 0i8 && (d4.to_u32() & 32u32) == 0u32 {
+                    pos += 1u64
+                    vlq_unsigned_to_i32(d4.to_u32())
+                } else {
+                    let dec: VlqDecoded32 = decode_vlq_i32(mappings, pos)?
+                    pos = dec.next
+                    dec.value
+                }
+                running_name_id = sat_add_signed_u32(running_name_id, name_delta)
+                if running_name_id >= num_names {
+                    fail .BadNameReference { id: running_name_id }
+                }
+                cur_name_id = running_name_id
+
+                // Reject 6+ field segments (validate remaining VLQs if any)
+                if pos < m_len && mappings[pos] != 44u8 && mappings[pos] != 59u8 {
+                    let extra: u32 = 5u32
+                    while pos < m_len && mappings[pos] != 44u8 && mappings[pos] != 59u8 {
+                        let dec: VlqDecoded32 = decode_vlq_i32(mappings, pos)?
+                        pos = dec.next
+                        extra += 1u32
+                    }
+                    fail .BadSegmentSize { count: extra }
+                }
+            }
+        }
+
+        if has_prev {
+            if dst_line < prev_line || (dst_line == prev_line && dst_col < prev_col) {
+                sorted = false
+            }
+        }
+        has_prev = true
+        prev_line = dst_line
+        prev_col = dst_col
+
+        let is_range: bool = if has_rmi { rmi_bit_is_set(rmi_bits.view_of(), line_seg_idx) } else { false }
+        tokens.push(RawToken {
+            dst_line,
+            dst_col,
+            src_line: cur_src_line,
+            src_col: cur_src_col,
+            src_id: cur_src_id,
+            name_id: cur_name_id,
+            is_range,
+        })
+
+        if pos < m_len && mappings[pos] == 44u8 {
+            pos += 1u64
+            line_seg_idx += 1u32
+        }
+    }
+
+    (move tokens, sorted)
+}
+
+// --- Zero-AST Streaming RFC 8259 JSON Reader ---
+
+@derive(Copy)
+priv struct JsonReader {
+    pub data: [u8]
+    pub pos: u64
+}
+
+@inline
+priv fn JsonReader.skip_ws(mut r: JsonReader) {
+    let n: u64 = r.data.len()
+    let p: u64 = r.pos
+    while p < n {
+        let b: u8 = r.data[p]
+        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    r.pos = p
+}
+
+@inline
+priv fn JsonReader.peek(r: JsonReader) -> Option<u8> {
+    if r.pos < r.data.len() { .Some(r.data[r.pos]) } else { .None }
+}
+
+@inline
+priv fn JsonReader.expect_byte(mut r: JsonReader, expected: u8) fails { SourceMapError } {
+    if r.pos >= r.data.len() {
+        fail .UnexpectedEof { offset: r.pos }
+    }
+    if r.data[r.pos] != expected {
+        fail .InvalidJson { offset: r.pos }
+    }
+    r.pos += 1u64
+}
+
+priv fn parse_hex4(data: [u8], pos: u64) -> u32 fails { SourceMapError } {
+    if pos + 4u64 > data.len() {
+        fail .UnexpectedEof { offset: pos }
+    }
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let nib: u8 = std.enc.HEX_VALUES[data[pos + i].to_u64()]
+        if nib >= 16u8 {
+            fail .InvalidEscape { offset: pos + i }
+        }
+        v = (v << 4u32) | nib.to_u32()
+        i += 1u64
+    }
+    v
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, code: u32) {
+    if code < 0x80u32 {
+        out.push_byte(code.to_u8())
+    } else if code < 0x800u32 {
+        out.push_byte((0xC0u32 | (code >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    } else if code < 0x10000u32 {
+        out.push_byte((0xE0u32 | (code >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (code >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((code >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Scans a JSON string literal starting at `"`.
+/// Returns `(content_start, content_end, has_escape)` and advances `r.pos` past the closing `"`.
+priv fn JsonReader.scan_string_span(mut r: JsonReader) -> (u64, u64, bool) fails { SourceMapError } {
+    r.expect_byte(34u8)?
+    let start: u64 = r.pos
+    let n: u64 = r.data.len()
+    let p: u64 = start
+    let has_esc: bool = false
+    while p < n {
+        let b: u8 = r.data[p]
+        if b == 34u8 {
+            r.pos = p + 1u64
+            return (start, p, has_esc)
+        }
+        if b == 92u8 {
+            has_esc = true
+            p += 1u64
+            if p >= n {
+                fail .UnexpectedEof { offset: p }
+            }
+            let esc: u8 = r.data[p]
+            if esc == 117u8 {
+                // \uXXXX
+                if p + 5u64 > n {
+                    fail .UnexpectedEof { offset: p }
+                }
+                p += 5u64
+            } else {
+                p += 1u64
+            }
+            continue
+        }
+        if b < 32u8 {
+            fail .InvalidJson { offset: p }
+        }
+        p += 1u64
+    }
+    fail .UnexpectedEof { offset: n }
+}
+
+/// Unescapes a JSON string interior slice `[start..end]` known to contain `\` escapes.
+priv fn unescape_json_bytes(data: [u8], start: u64, end: u64) -> std.bytes.Bytes fails { SourceMapError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let p: u64 = start
+    while p < end {
+        let b: u8 = data[p]
+        if b != 92u8 {
+            out.push_byte(b)
+            p += 1u64
+            continue
+        }
+        p += 1u64
+        if p >= end {
+            fail .InvalidEscape { offset: p }
+        }
+        let esc: u8 = data[p]
+        p += 1u64
+        match esc {
+            34u8 => out.push_byte(34u8),
+            92u8 => out.push_byte(92u8),
+            47u8 => out.push_byte(47u8),
+            98u8 => out.push_byte(8u8),
+            102u8 => out.push_byte(12u8),
+            110u8 => out.push_byte(10u8),
+            114u8 => out.push_byte(13u8),
+            116u8 => out.push_byte(9u8),
+            117u8 => {
+                let cp: u32 = parse_hex4(data, p)?
+                p += 4u64
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    // High surrogate: must be followed by \uDC00..\uDFFF
+                    if p + 6u64 > end || data[p] != 92u8 || data[p + 1u64] != 117u8 {
+                        fail .InvalidEscape { offset: p }
+                    }
+                    let lo: u32 = parse_hex4(data, p + 2u64)?
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        fail .InvalidEscape { offset: p + 2u64 }
+                    }
+                    p += 6u64
+                    let combined: u32 = 0x10000u32 + (((cp - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                    push_utf8_scalar(mut out, combined)
+                } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+                    fail .InvalidEscape { offset: p - 4u64 }
+                } else {
+                    push_utf8_scalar(mut out, cp)
+                }
+            },
+            _ => fail .InvalidEscape { offset: p - 1u64 },
+        }
+    }
+    out
+}
+
+/// Parses a JSON string into an owned `str` (zero-escape fast path validates UTF-8 directly).
+priv fn JsonReader.read_string(mut r: JsonReader) -> str fails { SourceMapError } {
+    let sp: (u64, u64, bool) = r.scan_string_span()?
+    if !sp.2 {
+        std.text.from_utf8_slice(r.data[sp.0..sp.1]) catch {
+            _ => fail .InvalidUtf8 { offset: sp.0 }
+        }
+    } else {
+        let buf: std.bytes.Bytes = unescape_json_bytes(r.data, sp.0, sp.1)?
+        buf.into_str() catch {
+            _ => fail .InvalidUtf8 { offset: sp.0 }
+        }
+    }
+}
+
+priv fn JsonReader.read_null(mut r: JsonReader) fails { SourceMapError } {
+    if r.pos + 4u64 > r.data.len() {
+        fail .UnexpectedEof { offset: r.pos }
+    }
+    if r.data[r.pos] != 110u8
+        || r.data[r.pos + 1u64] != 117u8
+        || r.data[r.pos + 2u64] != 108u8
+        || r.data[r.pos + 3u64] != 108u8
+    {
+        fail .InvalidJson { offset: r.pos }
+    }
+    r.pos += 4u64
+}
+
+priv fn JsonReader.read_u32(mut r: JsonReader) -> u32 fails { SourceMapError } {
+    r.skip_ws()
+    let start: u64 = r.pos
+    let n: u64 = r.data.len()
+    if start >= n {
+        fail .UnexpectedEof { offset: start }
+    }
+    let b0: u8 = r.data[start]
+    if b0 < 48u8 || b0 > 57u8 {
+        fail .InvalidJson { offset: start }
+    }
+    if b0 == 48u8 {
+        r.pos += 1u64
+        if r.pos < n && r.data[r.pos] >= 48u8 && r.data[r.pos] <= 57u8 {
+            fail .InvalidJson { offset: r.pos }
+        }
+        return 0u32
+    }
+    let val: u64 = 0u64
+    let p: u64 = start
+    while p < n {
+        let d: u8 = r.data[p]
+        if d < 48u8 || d > 57u8 {
+            break
+        }
+        val = val * 10u64 + (d - 48u8).to_u64()
+        if val > std.u32.MAX.to_u64() {
+            fail .InvalidJson { offset: p }
+        }
+        p += 1u64
+    }
+    r.pos = p
+    val.to_u32()
+}
+
+/// Scans a JSON number token and returns `(start, end)`.
+priv fn JsonReader.scan_number(mut r: JsonReader) -> (u64, u64) fails { SourceMapError } {
+    let start: u64 = r.pos
+    let n: u64 = r.data.len()
+    let p: u64 = start
+    if p < n && r.data[p] == 45u8 {
+        p += 1u64
+    }
+    if p >= n {
+        fail .UnexpectedEof { offset: p }
+    }
+    if r.data[p] == 48u8 {
+        p += 1u64
+    } else if r.data[p] >= 49u8 && r.data[p] <= 57u8 {
+        p += 1u64
+        while p < n && r.data[p] >= 48u8 && r.data[p] <= 57u8 {
+            p += 1u64
+        }
+    } else {
+        fail .InvalidJson { offset: p }
+    }
+    if p < n && r.data[p] == 46u8 {
+        p += 1u64
+        if p >= n || r.data[p] < 48u8 || r.data[p] > 57u8 {
+            fail .InvalidJson { offset: p }
+        }
+        while p < n && r.data[p] >= 48u8 && r.data[p] <= 57u8 {
+            p += 1u64
+        }
+    }
+    if p < n && (r.data[p] == 101u8 || r.data[p] == 69u8) {
+        p += 1u64
+        if p < n && (r.data[p] == 43u8 || r.data[p] == 45u8) {
+            p += 1u64
+        }
+        if p >= n || r.data[p] < 48u8 || r.data[p] > 57u8 {
+            fail .InvalidJson { offset: p }
+        }
+        while p < n && r.data[p] >= 48u8 && r.data[p] <= 57u8 {
+            p += 1u64
+        }
+    }
+    r.pos = p
+    (start, p)
+}
+
+/// Validates and skips an arbitrary JSON value with recursion depth limiting.
+priv fn JsonReader.skip_value(mut r: JsonReader, depth: u32) fails { SourceMapError } {
+    if depth > MAX_JSON_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_JSON_DEPTH }
+    }
+    r.skip_ws()
+    let .Some(b) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+    if b == 34u8 {
+        let sp: (u64, u64, bool) = r.scan_string_span()?
+        if sp.2 {
+            let unesc: std.bytes.Bytes = unescape_json_bytes(r.data, sp.0, sp.1)?
+            std.bytes.validate_utf8(unesc.view_of()) catch {
+                _ => fail .InvalidUtf8 { offset: sp.0 }
+            }
+        } else {
+            std.bytes.validate_utf8(r.data[sp.0..sp.1]) catch {
+                _ => fail .InvalidUtf8 { offset: sp.0 }
+            }
+        }
+    } else if b == 123u8 {
+        r.pos += 1u64
+        r.skip_ws()
+        if r.peek() is .Some(125u8) {
+            r.pos += 1u64
+            return
+        }
+        loop {
+            r.skip_ws()
+            let _ = r.scan_string_span()?
+            r.skip_ws()
+            r.expect_byte(58u8)?
+            r.skip_value(depth + 1u32)?
+            r.skip_ws()
+            let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+            if sep == 44u8 {
+                r.pos += 1u64
+            } else if sep == 125u8 {
+                r.pos += 1u64
+                break
+            } else {
+                fail .InvalidJson { offset: r.pos }
+            }
+        }
+    } else if b == 91u8 {
+        r.pos += 1u64
+        r.skip_ws()
+        if r.peek() is .Some(93u8) {
+            r.pos += 1u64
+            return
+        }
+        loop {
+            r.skip_value(depth + 1u32)?
+            r.skip_ws()
+            let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+            if sep == 44u8 {
+                r.pos += 1u64
+            } else if sep == 93u8 {
+                r.pos += 1u64
+                break
+            } else {
+                fail .InvalidJson { offset: r.pos }
+            }
+        }
+    } else if b == 110u8 {
+        r.read_null()?
+    } else if b == 116u8 {
+        if r.pos + 4u64 > r.data.len()
+            || r.data[r.pos + 1u64] != 114u8
+            || r.data[r.pos + 2u64] != 117u8
+            || r.data[r.pos + 3u64] != 101u8
+        {
+            fail .InvalidJson { offset: r.pos }
+        }
+        r.pos += 4u64
+    } else if b == 102u8 {
+        if r.pos + 5u64 > r.data.len()
+            || r.data[r.pos + 1u64] != 97u8
+            || r.data[r.pos + 2u64] != 108u8
+            || r.data[r.pos + 3u64] != 115u8
+            || r.data[r.pos + 4u64] != 101u8
+        {
+            fail .InvalidJson { offset: r.pos }
+        }
+        r.pos += 5u64
+    } else if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        let _ = r.scan_number()?
+    } else {
+        fail .InvalidJson { offset: r.pos }
+    }
+}
+
+priv fn JsonReader.read_opt_string_array(mut r: JsonReader) -> Vec<Option<str>> fails { SourceMapError } {
+    r.skip_ws()
+    if r.peek() is .Some(110u8) {
+        r.read_null()?
+        return []
+    }
+    r.expect_byte(91u8)?
+    let out: Vec<Option<str>> = []
+    r.skip_ws()
+    if r.peek() is .Some(93u8) {
+        r.pos += 1u64
+        return out
+    }
+    loop {
+        r.skip_ws()
+        let .Some(b) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if b == 110u8 {
+            r.read_null()?
+            out.push(.None)
+        } else if b == 34u8 {
+            out.push(.Some(r.read_string()?))
+        } else {
+            fail .InvalidJson { offset: r.pos }
+        }
+        r.skip_ws()
+        let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if sep == 44u8 {
+            r.pos += 1u64
+        } else if sep == 93u8 {
+            r.pos += 1u64
+            break
+        } else {
+            fail .InvalidJson { offset: r.pos }
+        }
+    }
+    out
+}
+
+/// Reads `names` array tolerating non-string entries (numbers stringified, others `""`)
+/// matching `getsentry/rust-sourcemap`.
+priv fn JsonReader.read_names_array(mut r: JsonReader, depth: u32) -> Vec<str> fails { SourceMapError } {
+    r.skip_ws()
+    if r.peek() is .Some(110u8) {
+        r.read_null()?
+        return []
+    }
+    r.expect_byte(91u8)?
+    let out: Vec<str> = []
+    r.skip_ws()
+    if r.peek() is .Some(93u8) {
+        r.pos += 1u64
+        return out
+    }
+    loop {
+        r.skip_ws()
+        let .Some(b) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if b == 34u8 {
+            out.push(r.read_string()?)
+        } else if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+            let num_sp: (u64, u64) = r.scan_number()?
+            let ns: str = std.text.from_utf8_slice(r.data[num_sp.0..num_sp.1]) catch {
+                _ => fail .InvalidUtf8 { offset: num_sp.0 }
+            }
+            out.push(move ns)
+        } else {
+            r.skip_value(depth + 1u32)?
+            out.push("")
+        }
+        r.skip_ws()
+        let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if sep == 44u8 {
+            r.pos += 1u64
+        } else if sep == 93u8 {
+            r.pos += 1u64
+            break
+        } else {
+            fail .InvalidJson { offset: r.pos }
+        }
+    }
+    out
+}
+
+priv fn JsonReader.read_u32_array(mut r: JsonReader, mut dst: Vec<u32>) fails { SourceMapError } {
+    r.skip_ws()
+    if r.peek() is .Some(110u8) {
+        r.read_null()?
+        return
+    }
+    r.expect_byte(91u8)?
+    r.skip_ws()
+    if r.peek() is .Some(93u8) {
+        r.pos += 1u64
+        return
+    }
+    loop {
+        dst.push(r.read_u32()?)
+        r.skip_ws()
+        let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if sep == 44u8 {
+            r.pos += 1u64
+        } else if sep == 93u8 {
+            r.pos += 1u64
+            break
+        } else {
+            fail .InvalidJson { offset: r.pos }
+        }
+    }
+}
+
+priv fn JsonReader.read_section_offset(mut r: JsonReader, depth: u32) -> (u32, u32) fails { SourceMapError } {
+    if depth > MAX_JSON_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_JSON_DEPTH }
+    }
+    r.skip_ws()
+    r.expect_byte(123u8)?
+    let line: u32 = 0u32
+    let col: u32 = 0u32
+    let has_line: bool = false
+    let has_col: bool = false
+    r.skip_ws()
+    if r.peek() is .Some(125u8) {
+        fail .InvalidJson { offset: r.pos }
+    }
+    loop {
+        r.skip_ws()
+        let key: str = r.read_string()?
+        r.skip_ws()
+        r.expect_byte(58u8)?
+        r.skip_ws()
+        if key == "line" {
+            line = r.read_u32()?
+            has_line = true
+        } else if key == "column" {
+            col = r.read_u32()?
+            has_col = true
+        } else {
+            r.skip_value(depth + 1u32)?
+        }
+        r.skip_ws()
+        let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if sep == 44u8 {
+            r.pos += 1u64
+        } else if sep == 125u8 {
+            r.pos += 1u64
+            break
+        } else {
+            fail .InvalidJson { offset: r.pos }
+        }
+    }
+    if !has_line || !has_col {
+        fail .InvalidJson { offset: r.pos }
+    }
+    (line, col)
+}
+
+priv fn JsonReader.read_sections(
+    mut r: JsonReader,
+    depth: u32,
+    mut maps_out: Vec<SourceMap>,
+    mut nested_out: Vec<SourceMapIndex>,
+) -> Vec<SourceMapSection> fails { SourceMapError } {
+    if depth > MAX_JSON_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_JSON_DEPTH }
+    }
+    r.skip_ws()
+    r.expect_byte(91u8)?
+    let sections: Vec<SourceMapSection> = []
+    r.skip_ws()
+    if r.peek() is .Some(93u8) {
+        r.pos += 1u64
+        return sections
+    }
+    loop {
+        r.skip_ws()
+        r.expect_byte(123u8)?
+        let has_offset: bool = false
+        let off_line: u32 = 0u32
+        let off_col: u32 = 0u32
+        let url: Option<str> = .None
+        let map_kind: SectionMapKind = .None
+        let map_idx: u32 = NO_ID
+
+        r.skip_ws()
+        if r.peek() is .Some(125u8) {
+            fail .InvalidJson { offset: r.pos }
+        }
+        loop {
+            r.skip_ws()
+            let key: str = r.read_string()?
+            r.skip_ws()
+            r.expect_byte(58u8)?
+            r.skip_ws()
+            if key == "offset" {
+                let off: (u32, u32) = r.read_section_offset(depth + 1u32)?
+                off_line = off.0
+                off_col = off.1
+                has_offset = true
+            } else if key == "url" {
+                if r.peek() is .Some(110u8) {
+                    r.read_null()?
+                    url = .None
+                } else {
+                    url = .Some(r.read_string()?)
+                }
+            } else if key == "map" {
+                if r.peek() is .Some(110u8) {
+                    r.read_null()?
+                    map_kind = .None
+                    map_idx = NO_ID
+                } else {
+                    let sub: DecodedMap = r.parse_map_object(depth + 1u32)?
+                    match sub.kind {
+                        .Regular => {
+                            map_idx = maps_out.len().to_u32()
+                            maps_out.push(move sub.regular)
+                            map_kind = .Regular
+                        },
+                        .Index => {
+                            map_idx = nested_out.len().to_u32()
+                            nested_out.push(move sub.index)
+                            map_kind = .Index
+                        },
+                    }
+                }
+            } else {
+                r.skip_value(depth + 1u32)?
+            }
+            r.skip_ws()
+            let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+            if sep == 44u8 {
+                r.pos += 1u64
+            } else if sep == 125u8 {
+                r.pos += 1u64
+                break
+            } else {
+                fail .InvalidJson { offset: r.pos }
+            }
+        }
+        if !has_offset {
+            fail .InvalidJson { offset: r.pos }
+        }
+        sections.push(SourceMapSection.new(off_line, off_col, move url, map_kind, map_idx))
+
+        r.skip_ws()
+        let .Some(arr_sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if arr_sep == 44u8 {
+            r.pos += 1u64
+        } else if arr_sep == 93u8 {
+            r.pos += 1u64
+            break
+        } else {
+            fail .InvalidJson { offset: r.pos }
+        }
+    }
+    sections
+}
+
+priv fn bytes_eq_ascii(data: [u8], start: u64, end: u64, lit: str) -> bool {
+    let n: u64 = end - start
+    if n != lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if data[start + i] != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a Source Map v3 or Indexed Source Map JSON object from `r`.
+priv fn JsonReader.parse_map_object(mut r: JsonReader, depth: u32) -> DecodedMap fails { SourceMapError } {
+    if depth > MAX_JSON_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_JSON_DEPTH }
+    }
+    r.skip_ws()
+    r.expect_byte(123u8)?
+
+    let has_version: bool = false
+    let version: u32 = 0u32
+    let file: Option<str> = .None
+    let source_root: Option<str> = .None
+    let source_names: Vec<Option<str>> = []
+    let sources_content: Vec<Option<str>> = []
+    let names: Vec<str> = []
+    let ignore_list: Vec<u32> = []
+    let has_sections: bool = false
+    let sections: Vec<SourceMapSection> = []
+    let section_maps: Vec<SourceMap> = []
+    let section_nested: Vec<SourceMapIndex> = []
+    let debug_id_camel: Option<DebugId> = .None
+    let debug_id_legacy: Option<DebugId> = .None
+
+    // Zero-copy span for `mappings` (falls back to owned Vec only when `\` escapes appear)
+    let map_span_start: u64 = 0u64
+    let map_span_end: u64 = 0u64
+    let has_map_owned: bool = false
+    let map_owned: Vec<u8> = []
+
+    // Zero-copy span for `rangeMappings`
+    let rmi_span_start: u64 = 0u64
+    let rmi_span_end: u64 = 0u64
+    let has_rmi_owned: bool = false
+    let rmi_owned: Vec<u8> = []
+
+    r.skip_ws()
+    if r.peek() is .Some(125u8) {
+        r.pos += 1u64
+        fail .MissingVersion
+    }
+
+    loop {
+        r.skip_ws()
+        let key_sp: (u64, u64, bool) = r.scan_string_span()?
+        let key_owned: str = if key_sp.2 {
+            let b: std.bytes.Bytes = unescape_json_bytes(r.data, key_sp.0, key_sp.1)?
+            b.into_str() catch { _ => fail .InvalidUtf8 { offset: key_sp.0 } }
+        } else {
+            ""
+        }
+        r.skip_ws()
+        r.expect_byte(58u8)?
+        r.skip_ws()
+
+        let ks: u64 = key_sp.0
+        let ke: u64 = key_sp.1
+        let has_esc: bool = key_sp.2
+
+        let is_version: bool = if has_esc { key_owned == "version" } else { bytes_eq_ascii(r.data, ks, ke, "version") }
+        let is_file: bool = !is_version && (if has_esc { key_owned == "file" } else { bytes_eq_ascii(r.data, ks, ke, "file") })
+        let is_source_root: bool = !is_version && !is_file && (if has_esc { key_owned == "sourceRoot" } else { bytes_eq_ascii(r.data, ks, ke, "sourceRoot") })
+        let is_sources: bool = !is_version && !is_file && !is_source_root && (if has_esc { key_owned == "sources" } else { bytes_eq_ascii(r.data, ks, ke, "sources") })
+        let is_sources_content: bool = !is_version && !is_file && !is_source_root && !is_sources && (if has_esc { key_owned == "sourcesContent" } else { bytes_eq_ascii(r.data, ks, ke, "sourcesContent") })
+        let is_names: bool = !is_version && !is_file && !is_source_root && !is_sources && !is_sources_content && (if has_esc { key_owned == "names" } else { bytes_eq_ascii(r.data, ks, ke, "names") })
+        let is_mappings: bool = !is_version && !is_file && !is_source_root && !is_sources && !is_sources_content && !is_names && (if has_esc { key_owned == "mappings" } else { bytes_eq_ascii(r.data, ks, ke, "mappings") })
+
+        if is_version {
+            version = r.read_u32()?
+            has_version = true
+        } else if is_file {
+            if r.peek() is .Some(110u8) {
+                r.read_null()?
+                file = .None
+            } else if r.peek() is .Some(34u8) {
+                file = .Some(r.read_string()?)
+            } else {
+                r.skip_value(depth + 1u32)?
+                file = .Some("<invalid>")
+            }
+        } else if is_source_root {
+            if r.peek() is .Some(110u8) {
+                r.read_null()?
+                source_root = .None
+            } else {
+                source_root = .Some(r.read_string()?)
+            }
+        } else if is_sources {
+            source_names = r.read_opt_string_array()?
+        } else if is_sources_content {
+            sources_content = r.read_opt_string_array()?
+        } else if is_names {
+            names = r.read_names_array(depth + 1u32)?
+        } else if is_mappings {
+            if r.peek() is .Some(110u8) {
+                r.read_null()?
+                map_span_start = 0u64
+                map_span_end = 0u64
+                has_map_owned = false
+                map_owned.clear()
+            } else {
+                let msp: (u64, u64, bool) = r.scan_string_span()?
+                if !msp.2 {
+                    map_span_start = msp.0
+                    map_span_end = msp.1
+                    has_map_owned = false
+                } else {
+                    let b: std.bytes.Bytes = unescape_json_bytes(r.data, msp.0, msp.1)?
+                    map_owned = b.into_vec()
+                    has_map_owned = true
+                }
+            }
+        } else if (if has_esc { key_owned == "rangeMappings" } else { bytes_eq_ascii(r.data, ks, ke, "rangeMappings") }) {
+            if r.peek() is .Some(110u8) {
+                r.read_null()?
+                rmi_span_start = 0u64
+                rmi_span_end = 0u64
+                has_rmi_owned = false
+                rmi_owned.clear()
+            } else {
+                let rsp: (u64, u64, bool) = r.scan_string_span()?
+                if !rsp.2 {
+                    rmi_span_start = rsp.0
+                    rmi_span_end = rsp.1
+                    has_rmi_owned = false
+                } else {
+                    let b: std.bytes.Bytes = unescape_json_bytes(r.data, rsp.0, rsp.1)?
+                    rmi_owned = b.into_vec()
+                    has_rmi_owned = true
+                }
+            }
+        } else if (if has_esc { key_owned == "ignoreList" || key_owned == "x_google_ignoreList" } else { bytes_eq_ascii(r.data, ks, ke, "ignoreList") || bytes_eq_ascii(r.data, ks, ke, "x_google_ignoreList") }) {
+            r.read_u32_array(mut ignore_list)?
+        } else if (if has_esc { key_owned == "debugId" } else { bytes_eq_ascii(r.data, ks, ke, "debugId") }) {
+            if r.peek() is .Some(110u8) {
+                r.read_null()?
+            } else {
+                let ds: str = r.read_string()?
+                debug_id_camel = .Some(DebugId.parse(ds)?)
+            }
+        } else if (if has_esc { key_owned == "debug_id" } else { bytes_eq_ascii(r.data, ks, ke, "debug_id") }) {
+            if r.peek() is .Some(110u8) {
+                r.read_null()?
+            } else {
+                let ds: str = r.read_string()?
+                debug_id_legacy = .Some(DebugId.parse(ds)?)
+            }
+        } else if (if has_esc { key_owned == "sections" } else { bytes_eq_ascii(r.data, ks, ke, "sections") }) {
+            if r.peek() is .Some(110u8) {
+                r.read_null()?
+            } else {
+                section_maps.clear()
+                section_nested.clear()
+                sections = r.read_sections(depth + 1u32, mut section_maps, mut section_nested)?
+                has_sections = true
+            }
+        } else {
+            r.skip_value(depth + 1u32)?
+        }
+
+        r.skip_ws()
+        let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+        if sep == 44u8 {
+            r.pos += 1u64
+        } else if sep == 125u8 {
+            r.pos += 1u64
+            break
+        } else {
+            fail .InvalidJson { offset: r.pos }
+        }
+    }
+
+    if !has_version {
+        fail .MissingVersion
+    }
+    if version != 3u32 {
+        fail .UnsupportedVersion { version }
+    }
+
+    let debug_id: Option<DebugId> = if debug_id_camel.is_some() { debug_id_camel } else { debug_id_legacy }
+
+    if has_sections {
+        let smi: SourceMapIndex = SourceMapIndex.from_parts(
+            move file,
+            move sections,
+            move section_maps,
+            move section_nested,
+        )
+        smi.set_debug_id(debug_id)
+        return DecodedMap.from_index(move smi)
+    }
+
+    let num_sources: u32 = source_names.len().to_u32()
+    let num_names: u32 = names.len().to_u32()
+
+    let map_slice: [u8] = if has_map_owned {
+        map_owned.view_of()
+    } else {
+        r.data[map_span_start..map_span_end]
+    }
+    let rmi_slice: [u8] = if has_rmi_owned {
+        rmi_owned.view_of()
+    } else {
+        r.data[rmi_span_start..rmi_span_end]
+    }
+
+    let decoded_pair: (Vec<RawToken>, bool) = decode_mappings_bytes(map_slice, rmi_slice, num_sources, num_names)?
+    let tokens: Vec<RawToken> = move decoded_pair.0
+    if !decoded_pair.1 {
+        sort_raw_tokens(mut tokens)
+    }
+
+    // Build ignore flags in O(num_sources + ignore_list.len())
+    let num_src_u64: u64 = source_names.len()
+    let ignored_flags: Vec<bool> = Vec.filled<bool>(num_src_u64, false)
+    let ii: u64 = 0u64
+    while ii < ignore_list.len() {
+        let idx: u64 = ignore_list[ii].to_u64()
+        if idx < num_src_u64 {
+            ignored_flags[idx] = true
+        }
+        ii += 1u64
+    }
+
+    let sources: Vec<RawSource> = Vec.with_capacity<RawSource>(num_src_u64)
+    let si: u64 = 0u64
+    for sname in move source_names {
+        let orig: Option<str> = sname.clone()
+        let content: Option<str> = if si < sources_content.len() {
+            std.mem.take(mut sources_content[si])
+        } else {
+            .None
+        }
+        sources.push(RawSource {
+            name: move sname,
+            original_name: move orig,
+            contents: move content,
+            ignored: ignored_flags[si],
+        })
+        si += 1u64
+    }
+
+    let sm: SourceMap = SourceMap.from_parts_sorted(
+        move file,
+        move tokens,
+        move names,
+        move sources,
+        move source_root,
+        debug_id,
+    )
+    DecodedMap.from_regular(move sm)
+}
+
+/// Decodes a Source Map v3 or Indexed Source Map from a UTF-8 byte slice,
+/// automatically stripping any leading anti-XSSI junk header (`)]}'\n`).
+pub fn decode_slice(input: [u8]) -> DecodedMap fails { SourceMapError } {
+    let clean: [u8] = strip_junk_header(input)?
+    let r: JsonReader = JsonReader { data: clean, pos: 0u64 }
+    let dm: DecodedMap = r.parse_map_object(0u32)?
+    r.skip_ws()
+    if r.pos != r.data.len() {
+        fail .InvalidJson { offset: r.pos }
+    }
+    dm
+}
+
+/// Decodes a Source Map v3 or Indexed Source Map from a UTF-8 string.
+pub fn decode_str(input: str) -> DecodedMap fails { SourceMapError } {
+    decode_slice(input)?
+}
+
+/// Decodes a regular (non-indexed) Source Map v3 from a byte slice.
+/// Fails with `SourceMapError.IncompatibleSourceMap` if the input is an Indexed Source Map.
+pub fn SourceMap.from_slice(input: [u8]) -> SourceMap fails { SourceMapError } {
+    decode_slice(input)?.into_regular()?
+}
+
+/// Decodes a regular Source Map v3 from a string.
+pub fn SourceMap.from_str(input: str) -> SourceMap fails { SourceMapError } {
+    SourceMap.from_slice(input)?
+}
+
+/// Decodes an Indexed Source Map v3 from a byte slice.
+/// Fails with `SourceMapError.IncompatibleSourceMap` if the input is a regular Source Map.
+pub fn SourceMapIndex.from_slice(input: [u8]) -> SourceMapIndex fails { SourceMapError } {
+    decode_slice(input)?.into_index()?
+}
+
+/// Decodes an Indexed Source Map v3 from a string.
+pub fn SourceMapIndex.from_str(input: str) -> SourceMapIndex fails { SourceMapError } {
+    SourceMapIndex.from_slice(input)?
+}
+
+/// Decodes an inline source map from a `data:application/json[;charset=utf-?8];base64,<data>` URL.
+pub fn decode_data_url(url: str) -> DecodedMap fails { SourceMapError } {
+    if !url.starts_with("data:application/json") {
+        fail .InvalidDataUrl
+    }
+    let rest: view str = url[21u64..url.len()]
+    let after_charset: view str = if rest.starts_with(";charset=") {
+        let cs: view str = rest[9u64..rest.len()]
+        if cs.starts_with("utf-8") {
+            cs[5u64..cs.len()]
+        } else if cs.starts_with("utf8") {
+            cs[4u64..cs.len()]
+        } else {
+            fail .InvalidDataUrl
+        }
+    } else {
+        rest
+    }
+    if !after_charset.starts_with(";base64,") {
+        fail .InvalidDataUrl
+    }
+    let b64: view str = after_charset[8u64..after_charset.len()]
+    let raw: Vec<u8> = std.enc.base64_decode_vec(b64, .Standard) catch {
+        _ => fail .InvalidDataUrl
+    }
+    decode_slice(raw.view_of())?
+}
+
+priv fn is_sourcemap_slice_impl(input: [u8]) -> bool fails { SourceMapError } {
+    let clean: [u8] = strip_junk_header(input)?
+    let r: JsonReader = JsonReader { data: clean, pos: 0u64 }
+    r.skip_ws()
+    r.expect_byte(123u8)?
+    let has_version: bool = false
+    let has_file: bool = false
+    let has_meta: bool = false
+    let has_mappings: bool = false
+    let has_sections: bool = false
+    r.skip_ws()
+    if r.peek() is .Some(125u8) {
+        r.pos += 1u64
+    } else {
+        loop {
+            r.skip_ws()
+            let key: str = r.read_string()?
+            r.skip_ws()
+            r.expect_byte(58u8)?
+            r.skip_ws()
+            if key == "version" {
+                let v: u32 = r.read_u32()?
+                if v != 3u32 { fail .UnsupportedVersion { version: v } }
+                has_version = true
+            } else if key == "file" {
+                r.skip_value(1u32)?
+                has_file = true
+            } else if key == "sources" || key == "sourceRoot" || key == "sourcesContent" || key == "names" {
+                r.skip_value(1u32)?
+                has_meta = true
+            } else if key == "mappings" {
+                r.skip_value(1u32)?
+                has_mappings = true
+            } else if key == "sections" {
+                r.skip_value(1u32)?
+                has_sections = true
+            } else {
+                r.skip_value(1u32)?
+            }
+            r.skip_ws()
+            let .Some(sep) = r.peek() else { fail .UnexpectedEof { offset: r.pos } }
+            if sep == 44u8 {
+                r.pos += 1u64
+            } else if sep == 125u8 {
+                r.pos += 1u64
+                break
+            } else {
+                fail .InvalidJson { offset: r.pos }
+            }
+        }
+    }
+    r.skip_ws()
+    if r.pos != r.data.len() {
+        fail .InvalidJson { offset: r.pos }
+    }
+    ((has_version || has_file) && has_meta && has_mappings) || (has_version && has_sections)
+}
+
+/// Returns true if `input` is a syntactically valid ECMA-426 Source Map v3 or Indexed Source Map
+/// (matching `rust-sourcemap`'s `is_sourcemap_slice` heuristic).
+pub fn is_sourcemap_slice(input: [u8]) -> bool {
+    let res: Result<bool, SourceMapError> = try is_sourcemap_slice_impl(input)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}

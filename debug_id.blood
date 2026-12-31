@@ -1,0 +1,107 @@
+/// Sentry Debug ID (128-bit UUID) per the Source Map Debug ID RFC (`debugId` / legacy `debug_id`).
+namespace sourcemap
+
+/// A 128-bit source map Debug ID formatted canonically as lowercase hyphenated UUID
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DebugId {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Returns the all-zero `DebugId` (`00000000-0000-0000-0000-000000000000`).
+@inline
+pub fn DebugId.nil() -> DebugId {
+    DebugId { hi: 0u64, lo: 0u64 }
+}
+
+/// Parses a `DebugId` from either 32 compact hex digits (`0123456789abcdef0123456789abcdef`)
+/// or 36 hyphenated UUID characters (`01234567-89ab-cdef-0123-456789abcdef`), case-insensitively.
+pub fn DebugId.parse(s: str) -> DebugId fails { SourceMapError } {
+    DebugId.parse_bytes(s)?
+}
+
+/// Parses a `DebugId` from raw ASCII bytes (32 compact hex or 36 hyphenated UUID).
+pub fn DebugId.parse_bytes(bytes: [u8]) -> DebugId fails { SourceMapError } {
+    let n: u64 = bytes.len()
+    if n == 36u64 {
+        if bytes[8] != 45u8 || bytes[13] != 45u8 || bytes[18] != 45u8 || bytes[23] != 45u8 {
+            fail .InvalidDebugId
+        }
+        let hi: u64 = 0u64
+        let lo: u64 = 0u64
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 36u64 {
+            if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+                i += 1u64
+                continue
+            }
+            let nib: u8 = std.enc.HEX_VALUES[bytes[i].to_u64()]
+            if nib >= 16u8 {
+                fail .InvalidDebugId
+            }
+            if count < 16u64 {
+                hi = (hi << 4u64) | nib.to_u64()
+            } else {
+                lo = (lo << 4u64) | nib.to_u64()
+            }
+            count += 1u64
+            i += 1u64
+        }
+        return DebugId { hi, lo }
+    }
+    if n == 32u64 {
+        let hi: u64 = 0u64
+        let lo: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let nib: u8 = std.enc.HEX_VALUES[bytes[i].to_u64()]
+            if nib >= 16u8 {
+                fail .InvalidDebugId
+            }
+            hi = (hi << 4u64) | nib.to_u64()
+            i += 1u64
+        }
+        while i < 32u64 {
+            let nib: u8 = std.enc.HEX_VALUES[bytes[i].to_u64()]
+            if nib >= 16u8 {
+                fail .InvalidDebugId
+            }
+            lo = (lo << 4u64) | nib.to_u64()
+            i += 1u64
+        }
+        return DebugId { hi, lo }
+    }
+    fail .InvalidDebugId
+}
+
+/// Appends the canonical 36-byte lowercase hyphenated UUID representation of `id` to `out`.
+pub fn DebugId.push_text(id: DebugId, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 8u64 || i == 12u64 {
+            out.push_byte(45u8)
+        }
+        let shift: u64 = (15u64 - i) * 4u64
+        out.push_byte(std.enc.hex_digit_lower((id.hi >> shift) & 15u64))
+        i += 1u64
+    }
+    out.push_byte(45u8)
+    let j: u64 = 0u64
+    while j < 16u64 {
+        if j == 4u64 {
+            out.push_byte(45u8)
+        }
+        let shift: u64 = (15u64 - j) * 4u64
+        out.push_byte(std.enc.hex_digit_lower((id.lo >> shift) & 15u64))
+        j += 1u64
+    }
+}
+
+/// Formats `id` as a canonical lowercase hyphenated UUID string (`36` bytes).
+pub fn DebugId.to_str(id: DebugId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    id.push_text(mut out)
+    out.into_str() ?? ""
+}

@@ -1,0 +1,134 @@
+/// Unit, edge-case, zero-allocation budget, and property tests for Base64 VLQ codecs.
+namespace sourcemap
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vlq_roundtrip_check(val: i64) -> bool fails { SourceMapError } {
+    let buf: [u8; 16] = [0u8; 16]
+    let written: u64 = encode_vlq_i64_into(val, mut buf, 0u64)?
+    if written == 0u64 || written > 13u64 {
+        return false
+    }
+    let dec: VlqDecoded = decode_vlq_i64(buf[0u64..written], 0u64)?
+    dec.value == val && dec.next == written
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vlq_error_paths_check() -> bool {
+    let empty: [u8; 0] = []
+    let r1: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64(empty, 0u64)
+    let trunc: [u8; 1] = [103u8] // 'g' (continuation bit set, truncated)
+    let r2: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64(trunc, 0u64)
+    let bad: [u8; 1] = [33u8] // '!'
+    let r3: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64(bad, 0u64)
+    // 14 consecutive '0' chars (each has continuation bit set => shift reaches 65)
+    let ovf: [u8; 14] = [48u8; 14]
+    let r4: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64(ovf, 0u64)
+    let r5: Result<VlqDecoded32, SourceMapError> = try decode_vlq_i32(ovf, 0u64)
+
+    let ok1: bool = match r1 { .Err(.VlqNoValues) => true, _ => false }
+    let ok2: bool = match r2 { .Err(.VlqTruncated) => true, _ => false }
+    let ok3: bool = match r3 { .Err(.InvalidBase64 { byte: 33u8, offset: 0u64 }) => true, _ => false }
+    let ok4: bool = match r4 { .Err(.VlqOverflow) => true, _ => false }
+    let ok5: bool = match r5 { .Err(.VlqOverflow) => true, _ => false }
+    ok1 && ok2 && ok3 && ok4 && ok5
+}
+
+test "vlq_spec_known_vectors" {
+    let seg1: Vec<i64> = decode_vlq_segment("AAAA")?
+    assert seg1.len() == 4u64
+    assert seg1[0] == 0i64 && seg1[1] == 0i64 && seg1[2] == 0i64 && seg1[3] == 0i64
+    assert encode_vlq_segment([0i64, 0i64, 0i64, 0i64]) == "AAAA"
+
+    let seg2: Vec<i64> = decode_vlq_segment("GAAIA")?
+    assert seg2.len() == 5u64
+    assert seg2[0] == 3i64 && seg2[1] == 0i64 && seg2[2] == 0i64 && seg2[3] == 4i64 && seg2[4] == 0i64
+    assert encode_vlq_segment([3i64, 0i64, 0i64, 4i64, 0i64]) == "GAAIA"
+
+    // Negative zero ("B") represents MIN per ECMA-426 / rust-sourcemap
+    let d64: VlqDecoded = decode_vlq_i64("B", 0u64)?
+    assert d64.value == std.i64.MIN && d64.next == 1u64
+    assert encode_vlq_i64(std.i64.MIN) == "B"
+
+    let d32: VlqDecoded32 = decode_vlq_i32("B", 0u64)?
+    assert d32.value == std.i32.MIN && d32.next == 1u64
+}
+
+test "vlq_edge_values_and_boundaries" {
+    let vals: [i64; 18] = [
+        0i64, 1i64, -1i64, 15i64, -15i64, 16i64, -16i64,
+        511i64, -511i64, 512i64, -512i64,
+        16383i64, -16383i64, 16384i64,
+        std.i32.MAX.to_i64(), std.i32.MIN.to_i64(),
+        std.i64.MAX, std.i64.MIN,
+    ]
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v: i64 = vals[i]
+        let enc: str = encode_vlq_i64(v)
+        let dec: VlqDecoded = decode_vlq_i64(enc, 0u64)?
+        assert dec.value == v
+        assert dec.next == enc.len()
+        i += 1u64
+    }
+    assert i == 18u64
+}
+
+test "vlq_overflow_and_malformed_rejection" {
+    // 32-bit overflow: "00000000000000" (upstream rust-sourcemap test_overflow)
+    let r32: Result<VlqDecoded32, SourceMapError> = try decode_vlq_i32("00000000000000", 0u64)
+    assert r32 is .Err(.VlqOverflow)
+
+    // 32-bit boundary: shift == 30 with payload > 3 ('E' has payload 4)
+    let r32b: Result<VlqDecoded32, SourceMapError> = try decode_vlq_i32("ggggggE", 0u64)
+    assert r32b is .Err(.VlqOverflow)
+
+    // 32-bit max valid unsigned (0xFFFF_FFFF = 6*5 + 2 bits = '++++++D')
+    let r32ok: (u32, u64) = decode_vlq_u32("//////D", 0u64)?
+    assert r32ok.0 == std.u32.MAX
+    assert r32ok.1 == 7u64
+
+    // 64-bit overflow: shift == 60 with payload > 15 ('Q' has value 16)
+    let r64b: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64("ggggggggggggQ", 0u64)
+    assert r64b is .Err(.VlqOverflow)
+
+    // 64-bit overflow: continuation bit set at shift == 60 ('g' repeated 13 times + 'A')
+    let r64c: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64("gggggggggggggA", 0u64)
+    assert r64c is .Err(.VlqOverflow)
+
+    // 64-bit max valid unsigned (0xFFFF_FFFF_FFFF_FFFF = 12*5 + 4 bits = 12x'/' + 'P')
+    let r64ok: (u64, u64) = decode_vlq_u64("////////////P", 0u64)?
+    assert r64ok.0 == std.u64.MAX
+    assert r64ok.1 == 13u64
+
+    // Truncated VLQ
+    let rt: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64("g", 0u64)
+    assert rt is .Err(.VlqTruncated)
+
+    // Invalid Base64 byte (non-ASCII 0xFF and ASCII '=')
+    let bad_hi: [u8; 1] = [255u8]
+    let rhi: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64(bad_hi, 0u64)
+    assert rhi is .Err(.InvalidBase64 { byte: 255u8, offset: 0u64 })
+
+    let req: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64("=", 0u64)
+    assert req is .Err(.InvalidBase64 { byte: 61u8, offset: 0u64 })
+
+    // BufferTooSmall in zero-alloc fixed encoder
+    let tiny: [u8; 1] = [0u8; 1]
+    let rbuf: Result<u64, SourceMapError> = try encode_vlq_i64_into(1000i64, mut tiny, 0u64)
+    assert rbuf is .Err(.BufferTooSmall)
+}
+
+test "vlq_zero_heap_alloc_budget_proved" {
+    assert zero_alloc_vlq_roundtrip_check(0i64)?
+    assert zero_alloc_vlq_roundtrip_check(1i64)?
+    assert zero_alloc_vlq_roundtrip_check(-1i64)?
+    assert zero_alloc_vlq_roundtrip_check(15i64)?
+    assert zero_alloc_vlq_roundtrip_check(-16i64)?
+    assert zero_alloc_vlq_roundtrip_check(511i64)?
+    assert zero_alloc_vlq_roundtrip_check(-512i64)?
+    assert zero_alloc_vlq_roundtrip_check(123456789012345i64)?
+    assert zero_alloc_vlq_roundtrip_check(-987654321098765i64)?
+    assert zero_alloc_vlq_roundtrip_check(std.i64.MAX)?
+    assert zero_alloc_vlq_roundtrip_check(std.i64.MIN)?
+    assert zero_alloc_vlq_error_paths_check()
+}

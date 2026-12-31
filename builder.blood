@@ -1,0 +1,313 @@
+/// `SourceMapBuilder`: incremental builder for constructing and deduplicating ECMA-426
+/// Source Maps (used directly by callers, by `SourceMapIndex.flatten`, and by `SourceMap.rewrite`).
+namespace sourcemap
+
+priv struct BuilderSource {
+    pub name: Option<str>
+    pub contents: Option<str>
+    pub ignored: bool
+}
+
+/// Incremental builder for constructing a `SourceMap` with automatic deduplication of
+/// `sources` (by `(name, contents)`) and `names`.
+pub struct SourceMapBuilder {
+    priv file: Option<str>
+    priv source_root: Option<str>
+    priv debug_id: Option<DebugId>
+    priv name_map: Map<str, u32>
+    priv names: Vec<str>
+    priv tokens: Vec<RawToken>
+    /// Fast lookup from source name -> first source ID; collisions with distinct contents
+    /// are scanned in `dup_named_sources`.
+    priv source_by_name: Map<str, u32>
+    priv dup_named_sources: Vec<u32>
+    priv unnamed_sources: Vec<u32>
+    priv sources: Vec<BuilderSource>
+}
+
+/// Creates a new `SourceMapBuilder` with optional generated `file` name.
+pub fn SourceMapBuilder.new(move file: Option<str>) -> SourceMapBuilder {
+    SourceMapBuilder {
+        file: move file,
+        source_root: .None,
+        debug_id: .None,
+        name_map: Map.new<str, u32>(),
+        names: [],
+        tokens: [],
+        source_by_name: Map.new<str, u32>(),
+        dup_named_sources: [],
+        unnamed_sources: [],
+        sources: [],
+    }
+}
+
+/// Sets the generated `file` name.
+pub fn SourceMapBuilder.set_file(mut b: SourceMapBuilder, move value: Option<str>) {
+    b.file = move value
+}
+
+/// Returns the currently set `file` name.
+pub fn SourceMapBuilder.get_file(b: SourceMapBuilder) -> Option<view str> from { b } {
+    if b.file is .Some(f) { .Some(f) } else { .None }
+}
+
+/// Sets the `sourceRoot`.
+pub fn SourceMapBuilder.set_source_root(mut b: SourceMapBuilder, move value: Option<str>) {
+    b.source_root = move value
+}
+
+/// Returns the currently set `sourceRoot`.
+pub fn SourceMapBuilder.get_source_root(b: SourceMapBuilder) -> Option<view str> from { b } {
+    if b.source_root is .Some(sr) { .Some(sr) } else { .None }
+}
+
+/// Sets the Sentry `DebugId`.
+pub fn SourceMapBuilder.set_debug_id(mut b: SourceMapBuilder, debug_id: Option<DebugId>) {
+    b.debug_id = debug_id
+}
+
+/// Returns the currently set `DebugId`.
+pub fn SourceMapBuilder.get_debug_id(b: SourceMapBuilder) -> Option<DebugId> {
+    b.debug_id
+}
+
+priv fn opt_str_eq_view(a: Option<str>, b: Option<view str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(sa), .Some(sb)) => sa == sb,
+        _ => false,
+    }
+}
+
+/// Registers a source `(name, contents)` with deduplication and returns its source ID,
+/// or `NO_ID` (`std.u32.MAX`) if both `name` and `contents` are `.None`.
+pub fn SourceMapBuilder.add_source(
+    mut b: SourceMapBuilder,
+    name: Option<view str>,
+    contents: Option<view str>,
+) -> u32 {
+    if name.is_none() && contents.is_none() {
+        return NO_ID
+    }
+    if name is .Some(nv) {
+        if b.source_by_name.get_view_str(nv) is .Some(first_id) {
+            let fid: u32 = first_id
+            if opt_str_eq_view(b.sources[fid.to_u64()].contents, contents) {
+                return fid
+            }
+            let di: u64 = 0u64
+            while di < b.dup_named_sources.len() {
+                let cid: u32 = b.dup_named_sources[di]
+                if opt_str_eq_view(b.sources[cid.to_u64()].name, name)
+                    && opt_str_eq_view(b.sources[cid.to_u64()].contents, contents)
+                {
+                    return cid
+                }
+                di += 1u64
+            }
+            let new_id: u32 = b.sources.len().to_u32()
+            b.sources.push(BuilderSource {
+                name: .Some(nv.to_owned()),
+                contents: if contents is .Some(cv) { .Some(cv.to_owned()) } else { .None },
+                ignored: false,
+            })
+            b.dup_named_sources.push(new_id)
+            return new_id
+        }
+        let new_id: u32 = b.sources.len().to_u32()
+        b.sources.push(BuilderSource {
+            name: .Some(nv.to_owned()),
+            contents: if contents is .Some(cv) { .Some(cv.to_owned()) } else { .None },
+            ignored: false,
+        })
+        b.source_by_name.insert_str_view(nv, new_id)
+        return new_id
+    }
+
+    // Unnamed source with contents
+    let ui: u64 = 0u64
+    while ui < b.unnamed_sources.len() {
+        let cid: u32 = b.unnamed_sources[ui]
+        if opt_str_eq_view(b.sources[cid.to_u64()].contents, contents) {
+            return cid
+        }
+        ui += 1u64
+    }
+    let new_id: u32 = b.sources.len().to_u32()
+    b.sources.push(BuilderSource {
+        name: .None,
+        contents: if contents is .Some(cv) { .Some(cv.to_owned()) } else { .None },
+        ignored: false,
+    })
+    b.unnamed_sources.push(new_id)
+    new_id
+}
+
+/// Updates the name of an already-registered source `src_id`.
+pub fn SourceMapBuilder.set_source_name(mut b: SourceMapBuilder, src_id: u32, move name: Option<str>) {
+    if src_id == NO_ID || src_id.to_u64() >= b.sources.len() { return }
+    b.sources[src_id.to_u64()].name = move name
+}
+
+/// Updates the contents of an already-registered source `src_id`.
+pub fn SourceMapBuilder.set_source_contents(mut b: SourceMapBuilder, src_id: u32, move contents: Option<str>) {
+    if src_id == NO_ID || src_id.to_u64() >= b.sources.len() { return }
+    b.sources[src_id.to_u64()].contents = move contents
+}
+
+/// Marks source `src_id` as ignored (`ignoreList`).
+pub fn SourceMapBuilder.add_to_ignore_list(mut b: SourceMapBuilder, src_id: u32) {
+    if src_id == NO_ID || src_id.to_u64() >= b.sources.len() { return }
+    b.sources[src_id.to_u64()].ignored = true
+}
+
+/// Registers a symbol name with deduplication and returns its name ID.
+pub fn SourceMapBuilder.add_name(mut b: SourceMapBuilder, name: view str) -> u32 {
+    if b.name_map.get_view_str(name) is .Some(id) {
+        return id
+    }
+    let count: u32 = b.names.len().to_u32()
+    b.names.push(name.to_owned())
+    b.name_map.insert_str_view(name, count)
+    count
+}
+
+/// Adds a mapping entry by resolving and deduplicating `source_name`, `source_contents`, and `name`.
+pub fn SourceMapBuilder.add(
+    mut b: SourceMapBuilder,
+    dst_line: u32,
+    dst_col: u32,
+    src_line: u32,
+    src_col: u32,
+    source_name: Option<view str>,
+    source_contents: Option<view str>,
+    name: Option<view str>,
+    is_range: bool,
+) -> RawToken {
+    let src_id: u32 = b.add_source(source_name, source_contents)
+    let name_id: u32 = if name is .Some(nv) { b.add_name(nv) } else { NO_ID }
+    let raw: RawToken = RawToken {
+        dst_line,
+        dst_col,
+        src_line,
+        src_col,
+        src_id,
+        name_id,
+        is_range,
+    }
+    b.tokens.push(raw)
+    raw
+}
+
+/// Adds a mapping entry using pre-registered `source` and `name` IDs.
+pub fn SourceMapBuilder.add_raw(
+    mut b: SourceMapBuilder,
+    dst_line: u32,
+    dst_col: u32,
+    src_line: u32,
+    src_col: u32,
+    source: Option<u32>,
+    name: Option<u32>,
+    is_range: bool,
+) -> RawToken {
+    let raw: RawToken = RawToken {
+        dst_line,
+        dst_col,
+        src_line,
+        src_col,
+        src_id: source ?? NO_ID,
+        name_id: name ?? NO_ID,
+        is_range,
+    }
+    b.tokens.push(raw)
+    raw
+}
+
+/// Options controlling which fields `SourceMapBuilder.add_token` copies from an existing token.
+@derive(Copy, Eq, Show)
+pub struct CopyTokenOptions {
+    /// If true, copies the token's symbol name.
+    pub with_name: bool = true
+    /// If true, copies the token's source file contents.
+    pub with_source_contents: bool = true
+}
+
+/// Copies an existing `Token` from `src_map` into `b`, using `opts` to control names and contents.
+pub fn SourceMapBuilder.add_token(
+    mut b: SourceMapBuilder,
+    src_map: SourceMap,
+    token: Token,
+    opts: CopyTokenOptions,
+) -> RawToken {
+    let name: Option<view str> = if opts.with_name { token.name } else { .None }
+    let src_name: Option<view str> = token.source_name
+    let src_contents: Option<view str> = if opts.with_source_contents && token.raw.src_id != NO_ID {
+        src_map.get_source_contents(token.raw.src_id)
+    } else {
+        .None
+    }
+    b.add(
+        token.get_dst_line(),
+        token.get_dst_col(),
+        token.get_src_line(),
+        token.get_src_col(),
+        src_name,
+        src_contents,
+        name,
+        token.is_range(),
+    )
+}
+
+/// Strips the first matching prefix from each source name in the builder.
+pub fn SourceMapBuilder.strip_prefixes(mut b: SourceMapBuilder, prefixes: [str]) {
+    let si: u64 = 0u64
+    let sn: u64 = b.sources.len()
+    while si < sn {
+        let replacement: Option<str> = if b.sources[si].name is .Some(cur) {
+            let found: Option<str> = .None
+            let pi: u64 = 0u64
+            while pi < prefixes.len() {
+                let pfx: str = if prefixes[pi].ends_with("/") {
+                    prefixes[pi].clone()
+                } else {
+                    let s: str = prefixes[pi].clone()
+                    s.push("/")
+                    s
+                }
+                if cur.starts_with(pfx) {
+                    let trimmed: str = cur[pfx.len()..cur.len()].clone()
+                    found = .Some(move trimmed)
+                    break
+                }
+                pi += 1u64
+            }
+            found
+        } else {
+            .None
+        }
+        if replacement is .Some(rep) {
+            b.sources[si].name = .Some(move rep)
+        }
+        si += 1u64
+    }
+}
+
+/// Finalizes the builder into an immutable `SourceMap`, sorting tokens and building `line_starts`.
+pub fn SourceMapBuilder.into_sourcemap(move b: SourceMapBuilder) -> SourceMap {
+    let sources: Vec<RawSource> = Vec.with_capacity<RawSource>(b.sources.len())
+    for s in move b.sources {
+        let orig: Option<str> = s.name.clone()
+        sources.push(RawSource {
+            name: move s.name,
+            original_name: move orig,
+            contents: move s.contents,
+            ignored: s.ignored,
+        })
+    }
+    let sm: SourceMap = SourceMap.new(move b.file, move b.tokens, move b.names, move sources)
+    if b.source_root is .Some(sr) {
+        sm.set_source_root(.Some(move sr))
+    }
+    sm.set_debug_id(b.debug_id)
+    sm
+}

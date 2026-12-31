@@ -1,0 +1,331 @@
+/// `SourceView`: line-indexed access to minified or original UTF-8 source text with
+/// JavaScript UTF-16 column slicing, JS identifier tokenization, original function-name
+/// resolution, and `sourceMappingURL` comment detection.
+namespace sourcemap
+
+/// Line-indexed view over a UTF-8 source string supporting O(1) line lookup,
+/// UTF-16 column slicing (matching ECMA-426 / JavaScript columns), and function-name resolution.
+@derive(Eq)
+pub struct SourceView {
+    priv source: str
+    /// Packed line-end offsets: `(end_byte_offset << 2) | terminator_bytes`,
+    /// where `terminator_bytes` is `0` (EOF), `1` (`\n` or `\r`), or `2` (`\r\n`).
+    priv line_ends: Vec<u64>
+}
+
+/// Builds the bit-packed line-end offset table for `s` in a single linear pass.
+priv fn index_lines(s: str) -> Vec<u64> {
+    let n: u64 = s.len()
+    let ends: Vec<u64> = Vec.with_capacity<u64>((n >> 6u64) + 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 10u8 {
+            ends.push((i << 2u64) | 1u64)
+            i += 1u64
+        } else if b == 13u8 {
+            if i + 1u64 < n && s.byte(i + 1u64) == 10u8 {
+                ends.push((i << 2u64) | 2u64)
+                i += 2u64
+            } else {
+                ends.push((i << 2u64) | 1u64)
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    ends.push(n << 2u64)
+    ends
+}
+
+/// Creates a new `SourceView` taking ownership of `source`.
+pub fn SourceView.new(move source: str) -> SourceView {
+    let line_ends: Vec<u64> = index_lines(source)
+    SourceView {
+        source: move source,
+        line_ends: move line_ends,
+    }
+}
+
+/// Creates a new `SourceView` by cloning `source`.
+pub fn SourceView.from_str(source: str) -> SourceView {
+    SourceView.new(source.clone())
+}
+
+/// Returns the entire source text as a zero-copy `view str`.
+@inline
+pub fn SourceView.source(sv: SourceView) -> view str from { sv } {
+    sv.source[0u64..sv.source.len()]
+}
+
+/// Returns the number of lines in the source text.
+@inline
+pub fn SourceView.line_count(sv: SourceView) -> u64 {
+    sv.line_ends.len()
+}
+
+/// Returns the 0-indexed line `idx` without trailing `\r` or `\n`, or `.None` if out of range.
+pub fn SourceView.get_line(sv: SourceView, idx: u32) -> Option<view str> from { sv } {
+    let i: u64 = idx.to_u64()
+    if i >= sv.line_ends.len() {
+        return .None
+    }
+    let end: u64 = sv.line_ends[i] >> 2u64
+    let start: u64 = if i == 0u64 {
+        0u64
+    } else {
+        let prev: u64 = sv.line_ends[i - 1u64]
+        (prev >> 2u64) + (prev & 3u64)
+    }
+    .Some(sv.source[start..end])
+}
+
+/// Returns all lines as zero-copy `view str` slices.
+pub fn SourceView.lines(sv: SourceView) -> Vec<view str> from { sv } {
+    let n: u64 = sv.line_ends.len()
+    let out: Vec<view str> = Vec.with_capacity<view str>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if sv.get_line(i.to_u32()) is .Some(line) {
+            let v: view str = line
+            out.push(v)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// UTF-8 byte length of a Unicode scalar value.
+@inline
+priv fn scalar_len_utf8(c: u32) -> u64 {
+    if c < 0x80u32 {
+        1u64
+    } else if c < 0x800u32 {
+        2u64
+    } else if c < 0x10000u32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+/// UTF-16 code-unit length of a Unicode scalar value (1 for BMP, 2 for astral surrogate pairs).
+@inline
+priv fn scalar_len_utf16(c: u32) -> u64 {
+    if c >= 0x10000u32 { 2u64 } else { 1u64 }
+}
+
+/// Returns a slice of 0-indexed `line` starting at JavaScript UTF-16 column `col` with
+/// UTF-16 width `span`, matching `rust-sourcemap::SourceView::get_line_slice`.
+pub fn SourceView.get_line_slice(sv: SourceView, line: u32, col: u32, span: u32) -> Option<view str> from { sv } {
+    let .Some(text) = sv.get_line(line) else { return .None }
+    let target_start: u64 = col.to_u64()
+    let target_end: u64 = target_start + span.to_u64()
+
+    let byte_off: u64 = 0u64
+    let utf16_idx: u64 = 0u64
+    let n: u64 = text.len()
+
+    while byte_off < n && utf16_idx < target_start {
+        let dec: std.text.Decoded = std.text.decode_char(text, byte_off)
+        byte_off += dec.len
+        utf16_idx += scalar_len_utf16(dec.c)
+    }
+
+    let start_byte: u64 = byte_off
+    let end_byte: u64 = byte_off
+    while end_byte < n && utf16_idx < target_end {
+        let dec: std.text.Decoded = std.text.decode_char(text, end_byte)
+        end_byte += dec.len
+        utf16_idx += scalar_len_utf16(dec.c)
+    }
+
+    if utf16_idx < target_end {
+        .None
+    } else {
+        .Some(text[start_byte..end_byte])
+    }
+}
+
+/// Converts a UTF-16 column offset on `line_text` into a UTF-8 byte offset.
+priv fn utf16_col_to_byte_offset(line_text: view str, col: u32) -> u64 {
+    let target: u64 = col.to_u64()
+    let byte_off: u64 = 0u64
+    let utf16_idx: u64 = 0u64
+    let n: u64 = line_text.len()
+    while byte_off < n && utf16_idx < target {
+        let dec: std.text.Decoded = std.text.decode_char(line_text, byte_off)
+        byte_off += dec.len
+        utf16_idx += scalar_len_utf16(dec.c)
+    }
+    byte_off
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Returns true if Unicode scalar `c` can start a JavaScript identifier.
+@inline
+priv fn is_js_id_start(c: u32) -> bool {
+    if c < 128u32 {
+        c == 36u32 || c == 95u32 || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+    } else {
+        // Non-ASCII letters/ideographs (Latin Extended, Greek, Cyrillic, CJK, Hangul, Kana, etc.)
+        (c >= 0xC0u32 && c != 0xD7u32 && c != 0xF7u32 && c <= 0x2FFFu32)
+            || (c >= 0x3040u32 && c <= 0xD7AFu32)
+            || (c >= 0xF900u32 && c <= 0xFFEFu32)
+    }
+}
+
+/// Returns true if Unicode scalar `c` can continue a JavaScript identifier.
+@inline
+priv fn is_js_id_continue(c: u32) -> bool {
+    if c < 128u32 {
+        c == 36u32
+            || c == 95u32
+            || (c >= 48u32 && c <= 57u32)
+            || (c >= 65u32 && c <= 90u32)
+            || (c >= 97u32 && c <= 122u32)
+    } else {
+        c == 0x200Cu32 || c == 0x200Du32 || is_js_id_start(c)
+    }
+}
+
+/// Extracts a leading JavaScript identifier from `s`, or `.None` if `s` does not start with one.
+pub fn strip_js_identifier(s: view str) -> Option<view str> from { s } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let first: std.text.Decoded = std.text.decode_char(s, 0u64)
+    if !is_js_id_start(first.c) {
+        return .None
+    }
+    let pos: u64 = first.len
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, pos)
+        if is_js_id_continue(dec.c) {
+            pos += dec.len
+        } else {
+            break
+        }
+    }
+    .Some(s[0u64..pos])
+}
+
+/// Returns true if the entire string `s` is a valid JavaScript identifier.
+pub fn is_valid_js_identifier(s: view str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    match strip_js_identifier(s) {
+        .Some(id) => id.len() == s.len(),
+        .None => false,
+    }
+}
+
+/// Extracts the first JavaScript identifier at the start of `s` (skipping leading whitespace).
+pub fn get_js_token(s: view str) -> Option<view str> from { s } {
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    while pos < n && is_ascii_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .None
+    }
+    strip_js_identifier(s[pos..n])
+}
+
+/// Extracts the JS identifier at the generated position of `tok` inside `sv`.
+priv fn token_js_ident(sv: SourceView, tok: RawToken) -> Option<view str> from { sv } {
+    let .Some(line_text) = sv.get_line(tok.dst_line) else { return .None }
+    let byte_off: u64 = utf16_col_to_byte_offset(line_text, tok.dst_col)
+    if byte_off >= line_text.len() {
+        return .None
+    }
+    get_js_token(line_text[byte_off..line_text.len()])
+}
+
+/// Resolves a minified function identifier to its original name by walking backwards up to
+/// 128 tokens from `token` in `sm` looking for the pattern `function <minified_name>`,
+/// matching `getsentry/rust-sourcemap::SourceView::get_original_function_name`.
+pub fn SourceView.get_original_function_name(
+    sv: SourceView,
+    sm: SourceMap,
+    token: Token,
+    minified_name: str,
+) -> Option<view str> from { sm } {
+    if !is_valid_js_identifier(minified_name) {
+        return .None
+    }
+    let idx: u64 = token.idx
+    let steps: u64 = 0u64
+    while steps < 128u64 {
+        if idx >= sm.tokens.len() {
+            break
+        }
+        let cur_raw: RawToken = sm.tokens[idx]
+        if token_js_ident(sv, cur_raw) is .Some(ident) {
+            if ident == minified_name && idx > 0u64 && steps + 1u64 < 128u64 {
+                let prev_raw: RawToken = sm.tokens[idx - 1u64]
+                if token_js_ident(sv, prev_raw) is .Some(prev_ident) {
+                    if prev_ident == "function" {
+                        return if cur_raw.name_id == NO_ID { .None } else { sm.get_name(cur_raw.name_id) }
+                    }
+                }
+            }
+        }
+        if idx == 0u64 {
+            break
+        }
+        idx -= 1u64
+        steps += 1u64
+    }
+    .None
+}
+
+/// Locates a `//# sourceMappingURL=...` or legacy `//@ sourceMappingURL=...` comment in `bytes`.
+pub fn locate_sourcemap_reference(bytes: [u8]) -> Option<SourceMapRef> fails { SourceMapError } {
+    let n: u64 = bytes.len()
+    let start: u64 = 0u64
+    while start < n {
+        let end: u64 = start
+        while end < n && bytes[end] != 10u8 && bytes[end] != 13u8 {
+            end += 1u64
+        }
+        let line_len: u64 = end - start
+        if line_len >= 21u64
+            && bytes[start] == 47u8
+            && bytes[start + 1u64] == 47u8
+            && (bytes[start + 2u64] == 35u8 || bytes[start + 2u64] == 64u8)
+        {
+            let is_legacy: bool = bytes[start + 2u64] == 64u8
+            let line_str: str = std.text.from_utf8_slice(bytes[start..end]) catch {
+                _ => fail .InvalidUtf8 { offset: start }
+            }
+            if line_str.starts_with("//# sourceMappingURL=") || line_str.starts_with("//@ sourceMappingURL=") {
+                let url: str = line_str[21u64..line_str.len()].trim()
+                if is_legacy {
+                    return .Some(.LegacyRef(move url))
+                } else {
+                    return .Some(.Ref(move url))
+                }
+            }
+        }
+        if end < n && bytes[end] == 13u8 && end + 1u64 < n && bytes[end + 1u64] == 10u8 {
+            start = end + 2u64
+        } else {
+            start = end + 1u64
+        }
+    }
+    .None
+}
+
+/// Locates a `sourceMappingURL` reference inside `sv`.
+pub fn SourceView.sourcemap_reference(sv: SourceView) -> Option<SourceMapRef> fails { SourceMapError } {
+    locate_sourcemap_reference(sv.source)?
+}

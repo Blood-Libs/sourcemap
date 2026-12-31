@@ -1,0 +1,602 @@
+/// Comprehensive unit & parity tests for SourceMap v3, SourceMapIndex, `lookup_token`,
+/// `SourceView`, `SourceMapBuilder`, `rewrite`, `adjust_mappings`, `DebugId`, `ignoreList`,
+/// `rangeMappings`, anti-XSSI headers, and Data URLs (ported from `getsentry/rust-sourcemap`).
+namespace sourcemap
+
+test "decode_basic_sourcemap_and_lookup_token" {
+    let input: str = "{\"version\":3,\"sources\":[\"coolstuff.js\"],\"names\":[\"x\",\"alert\"],\"mappings\":\"AAAA,GAAIA,GAAI,EACR,IAAIA,GAAK,EAAG,CACVC,MAAM\"}"
+    let sm: SourceMap = SourceMap.from_str(input)?
+
+    assert sm.get_source_count() == 1u32
+    assert sm.get_name_count() == 2u32
+    assert sm.get_token_count() == 9u32
+
+    // Verify named tokens match upstream test_basic_sourcemap
+    let named: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < sm.get_token_count().to_u64() {
+        let .Some(tok) = sm.get_token(i) else { assert false; break }
+        if tok.has_name() {
+            named.push(i)
+        }
+        i += 1u64
+    }
+    assert named.len() == 3u64
+    let .Some(n0) = sm.get_token(named[0]) else { assert false; return }
+    assert n0.get_source_name() == .Some("coolstuff.js")
+    assert n0.get_src() == (0u32, 4u32)
+    assert n0.get_name() == .Some("x")
+
+    let .Some(n1) = sm.get_token(named[1]) else { assert false; return }
+    assert n1.get_src() == (1u32, 4u32)
+    assert n1.get_name() == .Some("x")
+
+    let .Some(n2) = sm.get_token(named[2]) else { assert false; return }
+    assert n2.get_src() == (2u32, 2u32)
+    assert n2.get_name() == .Some("alert")
+
+    // Verify lookup_token matches upstream test_regular.rs
+    let .Some(t0) = sm.lookup_token(0u32, 0u32) else { assert false; return }
+    assert t0.get_source_name() == .Some("coolstuff.js")
+    assert t0.get_src() == (0u32, 0u32)
+    assert !t0.has_name()
+
+    let .Some(t1) = sm.lookup_token(0u32, 3u32) else { assert false; return }
+    assert t1.get_src() == (0u32, 4u32)
+    assert t1.get_name() == .Some("x")
+
+    let .Some(t2) = sm.lookup_token(0u32, 24u32) else { assert false; return }
+    assert t2.get_src() == (2u32, 8u32)
+    assert !t2.has_name()
+
+    // Columns continue out to infinity
+    let .Some(t3) = sm.lookup_token(0u32, 1000u32) else { assert false; return }
+    assert t3.get_src() == (2u32, 8u32)
+
+    // Prior lines returned when querying beyond last line
+    let .Some(t4) = sm.lookup_token(1000u32, 0u32) else { assert false; return }
+    assert t4.get_src() == (2u32, 8u32)
+}
+
+test "source_root_prefix_rules" {
+    let input: str = "{\"version\":3,\"sources\":[\"coolstuff.js\",\"/evencoolerstuff.js\",\"https://awesome.js\",\"http://plain.js\",\"./rel.js\"],\"sourceRoot\":\"webpack:///\",\"mappings\":\"\"}"
+    let sm: SourceMap = SourceMap.from_str(input)?
+    assert sm.get_source_root() == .Some("webpack:///")
+    assert sm.get_source_name(0u32) == .Some("webpack:///coolstuff.js")
+    assert sm.get_source_name(1u32) == .Some("/evencoolerstuff.js")
+    assert sm.get_source_name(2u32) == .Some("https://awesome.js")
+    assert sm.get_source_name(3u32) == .Some("http://plain.js")
+    assert sm.get_source_name(4u32) == .Some("webpack:///./rel.js")
+
+    // Clearing sourceRoot restores original unprefixed names
+    sm.set_source_root(.None)
+    assert sm.get_source_name(0u32) == .Some("coolstuff.js")
+    assert sm.get_source_name(4u32) == .Some("./rel.js")
+}
+
+test "anti_xssi_junk_header_stripping_and_validation" {
+    let with_lf: str = ")]}'\n{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"AAAA\"}"
+    let sm1: SourceMap = SourceMap.from_str(with_lf)?
+    assert sm1.get_token_count() == 1u32
+
+    let with_crlf: str = ")]}garbage\r\n{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"AAAA\"}"
+    let sm2: SourceMap = SourceMap.from_str(with_crlf)?
+    assert sm2.get_token_count() == 1u32
+
+    // Bare '\r' without '\n' in junk header must fail with InvalidHeader
+    let bad: str = ")]}'\r{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"\"}"
+    let res: Result<SourceMap, SourceMapError> = try SourceMap.from_str(bad)
+    assert res is .Err(.InvalidHeader { .. })
+}
+
+test "strict_version_3_enforcement" {
+    let v2: str = "{\"version\":2,\"sources\":[],\"names\":[],\"mappings\":\"\"}"
+    let r2: Result<DecodedMap, SourceMapError> = try decode_str(v2)
+    assert r2 is .Err(.UnsupportedVersion { version: 2u32 })
+
+    let v4: str = "{\"version\":4,\"sources\":[],\"names\":[],\"mappings\":\"\"}"
+    let r4: Result<DecodedMap, SourceMapError> = try decode_str(v4)
+    assert r4 is .Err(.UnsupportedVersion { version: 4u32 })
+
+    let missing: str = "{\"sources\":[],\"names\":[],\"mappings\":\"\"}"
+    let rm: Result<DecodedMap, SourceMapError> = try decode_str(missing)
+    assert rm is .Err(.MissingVersion)
+}
+
+test "lookup_token_edge_cases_and_greatest_lower_bound_parity" {
+    // Build a map with:
+    // - empty line 0
+    // - line 1 starting at col 5 (so (1, 0..4) has NO prior token -> None)
+    // - line 1 has duplicate tokens at col 10 (indices 1, 2, 3) and token at col 20 (idx 4)
+    // - empty line 2 (so (2, 0) returns line 1's last token at (1, 20)!)
+    // - line 3 starting at col 4 (so (3, 2) returns line 1's last token at (1, 20)!)
+    let b: SourceMapBuilder = SourceMapBuilder.new(.Some("edge.js"))
+    let s0: u32 = b.add_source(.Some("src.ts"), .None)
+    let n0: u32 = b.add_name("first10")
+    let n1: u32 = b.add_name("mid10")
+    let n2: u32 = b.add_name("last10")
+    let _ = b.add_raw(1u32, 5u32, 10u32, 0u32, .Some(s0), .None, false)
+    let _ = b.add_raw(1u32, 10u32, 11u32, 1u32, .Some(s0), .Some(n0), false)
+    let _ = b.add_raw(1u32, 10u32, 11u32, 2u32, .Some(s0), .Some(n1), false)
+    let _ = b.add_raw(1u32, 10u32, 11u32, 3u32, .Some(s0), .Some(n2), false)
+    let _ = b.add_raw(1u32, 20u32, 12u32, 0u32, .Some(s0), .None, false)
+    let _ = b.add_raw(3u32, 4u32, 30u32, 0u32, .Some(s0), .None, false)
+    let sm: SourceMap = b.into_sourcemap()
+
+    // Before first token -> None
+    assert sm.lookup_token(0u32, 0u32).is_none()
+    assert sm.lookup_token(0u32, 99u32).is_none()
+    assert sm.lookup_token(1u32, 0u32).is_none()
+    assert sm.lookup_token(1u32, 4u32).is_none()
+
+    // Exact match on first token
+    let .Some(t5) = sm.lookup_token(1u32, 5u32) else { assert false; return }
+    assert t5.get_dst() == (1u32, 5u32) && t5.get_src() == (10u32, 0u32)
+
+    // Between 5 and 10 -> (1, 5)
+    let .Some(t8) = sm.lookup_token(1u32, 8u32) else { assert false; return }
+    assert t8.get_dst() == (1u32, 5u32)
+
+    // Exact match on duplicate (1, 10) -> returns FIRST duplicate ("first10"), matching greatest_lower_bound
+    let .Some(t10) = sm.lookup_token(1u32, 10u32) else { assert false; return }
+    assert t10.get_name() == .Some("first10") && t10.get_src_col() == 1u32
+
+    // Query between duplicate (1, 10) and (1, 20) -> returns LAST duplicate ("last10"), matching greatest_lower_bound
+    let .Some(t15) = sm.lookup_token(1u32, 15u32) else { assert false; return }
+    assert t15.get_name() == .Some("last10") && t15.get_src_col() == 3u32
+
+    // Empty line 2 -> last token of line 1 (1, 20)
+    let .Some(t20) = sm.lookup_token(2u32, 0u32) else { assert false; return }
+    assert t20.get_dst() == (1u32, 20u32) && t20.get_src() == (12u32, 0u32)
+
+    // Line 3 before col 4 -> falls back to last token of line 1 (1, 20)
+    let .Some(t32) = sm.lookup_token(3u32, 2u32) else { assert false; return }
+    assert t32.get_dst() == (1u32, 20u32)
+
+    // Line 3 at col 4 -> (3, 4)
+    let .Some(t34) = sm.lookup_token(3u32, 4u32) else { assert false; return }
+    assert t34.get_dst() == (3u32, 4u32) && t34.get_src() == (30u32, 0u32)
+
+    // Empty map -> None
+    let empty: SourceMap = SourceMap.new(.None, [], [], [])
+    assert empty.lookup_token(0u32, 0u32).is_none()
+}
+
+test "lookup_token_fallback_when_line_exceeds_dense_index" {
+    let b: SourceMapBuilder = SourceMapBuilder.new(.None)
+    let s0: u32 = b.add_source(.Some("big.js"), .None)
+    let _ = b.add_raw(0u32, 0u32, 0u32, 0u32, .Some(s0), .None, false)
+    let _ = b.add_raw(300000u32, 12u32, 42u32, 7u32, .Some(s0), .None, false)
+    let sm: SourceMap = b.into_sourcemap()
+    // Dense index is skipped because max_line > 262144
+    assert sm.line_starts.is_empty()
+
+    let .Some(t1) = sm.lookup_token(150000u32, 0u32) else { assert false; return }
+    assert t1.get_dst() == (0u32, 0u32)
+    let .Some(t2) = sm.lookup_token(300000u32, 12u32) else { assert false; return }
+    assert t2.get_src() == (42u32, 7u32)
+    let .Some(t3) = sm.lookup_token(500000u32, 0u32) else { assert false; return }
+    assert t3.get_dst() == (300000u32, 12u32)
+}
+
+test "indexed_sourcemap_lookup_and_flatten" {
+    // Port of getsentry/rust-sourcemap tests/test_index.rs::test_basic_indexed_sourcemap
+    let input: str = "{\"version\":3,\"file\":\"min.js\",\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"map\":{\"version\":3,\"sources\":[\"file1.js\"],\"names\":[\"add\",\"a\",\"b\"],\"mappings\":\"AAAA,QAASA,KAAIC,EAAGC,GACf,YACA,OAAOD,GAAIC\",\"file\":\"file1.min.js\"}},{\"offset\":{\"line\":1,\"column\":1},\"map\":{\"version\":3,\"sources\":[\"file2.js\"],\"names\":[\"multiply\",\"a\",\"b\",\"divide\",\"add\",\"c\",\"e\",\"Raven\",\"captureException\"],\"mappings\":\"AAAA,QAASA,UAASC,EAAGC,GACpB,YACA,OAAOD,GAAIC,EAEZ,QAASC,QAAOF,EAAGC,GAClB,YACA,KACC,MAAOF,UAASI,IAAIH,EAAGC,GAAID,EAAGC,GAAKG,EAClC,MAAOC,GACRC,MAAMC,iBAAiBF\",\"file\":\"file2.min.js\",\"ignoreList\":[0]}}]}"
+    let ism: SourceMapIndex = SourceMapIndex.from_str(input)?
+    assert ism.get_file() == .Some("min.js")
+    assert ism.get_section_count() == 2u32
+
+    // Direct lookup_token on SourceMapIndex
+    let .Some(k0) = ism.lookup_token(0u32, 0u32) else { assert false; return }
+    assert k0.get_source_name() == .Some("file1.js") && k0.get_src() == (0u32, 0u32) && !k0.has_name()
+
+    let .Some(k1) = ism.lookup_token(1u32, 0u32) else { assert false; return }
+    assert k1.get_source_name() == .Some("file1.js") && k1.get_src() == (2u32, 12u32) && k1.get_name() == .Some("b")
+
+    let .Some(k2) = ism.lookup_token(1u32, 1u32) else { assert false; return }
+    assert k2.get_source_name() == .Some("file2.js") && k2.get_src() == (0u32, 0u32) && !k2.has_name()
+
+    let .Some(k3) = ism.lookup_token(1u32, 8u32) else { assert false; return }
+    assert k3.get_source_name() == .Some("file2.js") && k3.get_src() == (0u32, 0u32)
+
+    let .Some(k4) = ism.lookup_token(1u32, 9u32) else { assert false; return }
+    assert k4.get_source_name() == .Some("file2.js") && k4.get_src() == (0u32, 9u32) && k4.get_name() == .Some("multiply")
+
+    // Flatten combines both sections, deduplicates shared names ("add","a","b"), and preserves ignoreList
+    let flat: SourceMap = ism.flatten()?
+    assert flat.get_file() == .Some("min.js")
+    assert flat.get_source_count() == 2u32
+    assert flat.get_name_count() == 9u32
+    let ig: Vec<u32> = flat.ignore_list()
+    assert ig.len() == 1u64 && ig[0] == 1u32
+
+    let .Some(fk4) = flat.lookup_token(1u32, 9u32) else { assert false; return }
+    assert fk4.get_source_name() == .Some("file2.js")
+    assert fk4.get_src() == (0u32, 9u32)
+    assert fk4.get_name() == .Some("multiply")
+    assert fk4.is_source_ignored()
+}
+
+test "indexed_sourcemap_cannot_flatten_external_and_adjust_rows" {
+    let ext: str = "{\"version\":3,\"file\":\"out.js\",\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"url\":\"chunk0.js.map\"}]}"
+    let smi: SourceMapIndex = SourceMapIndex.from_str(ext)?
+    let r: Result<SourceMap, SourceMapError> = try smi.flatten()
+    assert r is .Err(.CannotFlatten)
+
+    // adjust_sections_offset_rows normal & overflow rollback
+    let smi2: SourceMapIndex = SourceMapIndex.new(.Some("a.js"))
+    smi2.add_external_section(0u32, 0u32, .None)
+    smi2.add_external_section(10u32, 5u32, .None)
+    assert smi2.adjust_sections_offset_rows(3u32)
+    assert smi2.sections[0].offset_line == 3u32
+    assert smi2.sections[1].offset_line == 13u32
+    // Overflow must leave sections unchanged
+    assert !smi2.adjust_sections_offset_rows(std.u32.MAX)
+    assert smi2.sections[0].offset_line == 3u32
+    assert smi2.sections[1].offset_line == 13u32
+}
+
+test "ignore_list_ecma426_and_x_google_ignore_list" {
+    let legacy: str = "{\"version\":3,\"sources\":[\"app.js\",\"vendor.js\",\"poly.js\"],\"names\":[],\"mappings\":\"AAAA,CACA,CACA\",\"x_google_ignoreList\":[1,2]}"
+    let sm: SourceMap = SourceMap.from_str(legacy)?
+    assert !sm.is_source_ignored(0u32)
+    assert sm.is_source_ignored(1u32)
+    assert sm.is_source_ignored(2u32)
+
+    let out: str = sm.to_json_str()
+    assert out.contains("\"ignoreList\":[1,2]")
+    let sm2: SourceMap = SourceMap.from_str(out)?
+    assert sm2.ignore_list() == sm.ignore_list()
+}
+
+test "debug_id_camel_and_legacy_precedence_and_roundtrip" {
+    let both: str = "{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"\",\"debug_id\":\"11111111-1111-1111-1111-111111111111\",\"debugId\":\"0123456789ABCDEF0123456789abcdef\"}"
+    let sm: SourceMap = SourceMap.from_str(both)?
+    let .Some(did) = sm.get_debug_id() else { assert false; return }
+    assert did.to_str() == "01234567-89ab-cdef-0123-456789abcdef"
+
+    let out: str = sm.to_json_str()
+    assert out.contains("\"debugId\":\"01234567-89ab-cdef-0123-456789abcdef\"")
+    assert !out.contains("debug_id")
+
+    // Legacy snake_case alone also works and serializes as camelCase debugId
+    let only_legacy: str = "{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"\",\"debug_id\":\"fedcba9876543210fedcba9876543210\"}"
+    let sm2: SourceMap = SourceMap.from_str(only_legacy)?
+    let .Some(did2) = sm2.get_debug_id() else { assert false; return }
+    assert did2.to_str() == "fedcba98-7654-3210-fedc-ba9876543210"
+
+    // Invalid debugId rejected
+    let bad: str = "{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"\",\"debugId\":\"not-a-uuid\"}"
+    let rbad: Result<SourceMap, SourceMapError> = try SourceMap.from_str(bad)
+    assert rbad is .Err(.InvalidDebugId)
+}
+
+test "range_mappings_decode_lookup_and_roundtrip" {
+    // Port of test_decoder.rs::test_sourcemap_range_mappings & test_encoder.rs::test_basic_range
+    let input: str = "{\"version\":3,\"sources\":[null],\"names\":[\"console\",\"log\",\"ab\"],\"mappings\":\"AACAA,QAAQC,GAAG,CAAC,OAAM,OAAM,QACxBD,QAAQC,GAAG,CAAC,QAEZD,QAAQC,GAAG,CAJD;IAACC,IAAI;AAAI,IAKnBF,QAAQC,GAAG,CAAC,YACZD,QAAQC,GAAG,CAAC\",\"rangeMappings\":\"AAB;;g\"}"
+    let sm: SourceMap = SourceMap.from_str(input)?
+
+    let range_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sm.get_token_count().to_u64() {
+        let .Some(t) = sm.get_token(i) else { break }
+        if t.is_range() {
+            range_count += 1u64
+        }
+        i += 1u64
+    }
+    assert range_count == 2u64
+
+    // Roundtrip through JSON preserves all tokens and range flags
+    let encoded: Vec<u8> = sm.to_json_bytes()
+    let sm2: SourceMap = SourceMap.from_slice(encoded.view_of())?
+    assert sm2.tokens == sm.tokens
+
+    // Range token shifts src_col by (col - dst_col) on lookup_token
+    let b: SourceMapBuilder = SourceMapBuilder.new(.None)
+    let id: u32 = b.add_source(.Some("input.js"), .None)
+    let _ = b.add_raw(1u32, 0u32, 2u32, 2u32, .Some(id), .None, true)
+    let rsm: SourceMap = b.into_sourcemap()
+    let .Some(rt0) = rsm.lookup_token(1u32, 0u32) else { assert false; return }
+    assert rt0.get_src() == (2u32, 2u32)
+    let .Some(rt8) = rsm.lookup_token(1u32, 8u32) else { assert false; return }
+    assert rt8.get_src() == (2u32, 10u32)
+    let .Some(rt12) = rsm.lookup_token(1u32, 12u32) else { assert false; return }
+    assert rt12.get_src() == (2u32, 14u32)
+}
+
+test "sourceview_lines_utf16_slicing_and_function_name" {
+    // Port of sourceview.rs::test_minified_source_view
+    let v1: SourceView = SourceView.from_str("a\nb\nc")
+    assert v1.line_count() == 3u64
+    assert v1.get_line(0u32) == .Some("a")
+    assert v1.get_line(1u32) == .Some("b")
+    assert v1.get_line(2u32) == .Some("c")
+    assert v1.get_line(3u32).is_none()
+
+    let v2: SourceView = SourceView.from_str("a\r\nb\r\nc")
+    assert v2.line_count() == 3u64
+    assert v2.get_line(0u32) == .Some("a")
+    assert v2.get_line(1u32) == .Some("b")
+    assert v2.get_line(2u32) == .Some("c")
+
+    let v3: SourceView = SourceView.from_str("abc👌def\nblah")
+    assert v3.get_line_slice(0u32, 0u32, 3u32) == .Some("abc")
+    assert v3.get_line_slice(0u32, 3u32, 1u32) == .Some("👌")
+    assert v3.get_line_slice(0u32, 3u32, 2u32) == .Some("👌")
+    assert v3.get_line_slice(0u32, 3u32, 3u32) == .Some("👌d")
+    assert v3.get_line_slice(0u32, 0u32, 4u32) == .Some("abc👌")
+    assert v3.get_line_slice(0u32, 0u32, 5u32) == .Some("abc👌")
+    assert v3.get_line_slice(0u32, 0u32, 6u32) == .Some("abc👌d")
+    assert v3.get_line_slice(1u32, 0u32, 4u32) == .Some("blah")
+    assert v3.get_line_slice(1u32, 0u32, 5u32).is_none()
+
+    let v4: SourceView = SourceView.from_str("a\nb\nc\n")
+    assert v4.line_count() == 4u64
+    assert v4.get_line(3u32) == .Some("")
+    assert v4.get_line(4u32).is_none()
+
+    // Original function name resolution via SourceView
+    let min_src: str = "function a(b){return b+1}"
+    let sv: SourceView = SourceView.from_str(min_src)
+    let b: SourceMapBuilder = SourceMapBuilder.new(.Some("min.js"))
+    let sid: u32 = b.add_source(.Some("orig.js"), .None)
+    let nid: u32 = b.add_name("computeTotal")
+    let _ = b.add_raw(0u32, 0u32, 0u32, 0u32, .Some(sid), .None, false)       // "function"
+    let _ = b.add_raw(0u32, 9u32, 0u32, 9u32, .Some(sid), .Some(nid), false)  // "a" -> "computeTotal"
+    let _ = b.add_raw(0u32, 14u32, 1u32, 2u32, .Some(sid), .None, false)      // "return"
+    let sm: SourceMap = b.into_sourcemap()
+    assert sm.get_original_function_name(0u32, 14u32, "a", sv) == .Some("computeTotal")
+    assert sm.get_original_function_name(0u32, 14u32, "bad.name", sv).is_none()
+}
+
+test "builder_exact_json_output_and_data_url_roundtrip" {
+    // Port of tests/test_builder.rs::test_builder_into_sourcemap
+    let b: SourceMapBuilder = SourceMapBuilder.new(.None)
+    b.set_source_root(.Some("/foo/bar"))
+    let _ = b.add_source(.Some("baz.js"), .None)
+    let _ = b.add_name("x")
+    b.add_to_ignore_list(0u32)
+    let sm: SourceMap = b.into_sourcemap()
+
+    assert sm.get_source_root() == .Some("/foo/bar")
+    assert sm.get_source_name(0u32) == .Some("/foo/bar/baz.js")
+    assert sm.get_name(0u32) == .Some("x")
+
+    let expected: str = "{\"version\":3,\"sources\":[\"baz.js\"],\"sourceRoot\":\"/foo/bar\",\"names\":[\"x\"],\"mappings\":\"\",\"ignoreList\":[0]}"
+    assert sm.to_json_str() == expected
+
+    // Port of tests/test_encoder.rs::test_sourcemap_data_url
+    let inp: str = "{\"version\":3,\"file\":\"build/foo.min.js\",\"sources\":[\"src/foo.js\"],\"names\":[],\"mappings\":\"AAAA\",\"sourceRoot\":\"/\"}"
+    let sm2: SourceMap = SourceMap.from_str(inp)?
+    let url: str = sm2.to_data_url()
+    assert url == "data:application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozLCJmaWxlIjoiYnVpbGQvZm9vLm1pbi5qcyIsInNvdXJjZXMiOlsic3JjL2Zvby5qcyJdLCJzb3VyY2VSb290IjoiLyIsIm5hbWVzIjpbXSwibWFwcGluZ3MiOiJBQUFBIn0="
+
+    let decoded: DecodedMap = decode_data_url(url)?
+    assert decoded.is_regular()
+    assert decoded.get_file() == .Some("build/foo.min.js")
+}
+
+test "rewrite_and_adjust_mappings" {
+    let input: str = "{\"version\":3,\"file\":\"app.js\",\"sources\":[\"/workspace/pkg/a.ts\",\"/workspace/pkg/b.ts\"],\"sourcesContent\":[\"const a = 1;\",\"const b = 2;\"],\"names\":[\"alpha\",\"beta\"],\"mappings\":\"AAAA,KAAKA,CCAA,KAAKC\",\"debugId\":\"01234567-89ab-cdef-0123-456789abcdef\",\"ignoreList\":[1]}"
+    let sm: SourceMap = SourceMap.from_str(input)?
+
+    let opts: RewriteOptions = RewriteOptions {
+        with_names: false,
+        with_source_contents: false,
+        strip_prefixes: ["~"],
+    }
+    let rw: SourceMap = sm.rewrite(opts)
+    assert rw.get_name_count() == 0u32
+    assert rw.get_source_contents(0u32).is_none()
+    assert rw.get_source_name(0u32) == .Some("a.ts")
+    assert rw.get_source_name(1u32) == .Some("b.ts")
+    assert rw.is_source_ignored(1u32)
+    assert rw.get_debug_id() == sm.get_debug_id()
+
+    // adjust_mappings: shift line +2 and col +4 on line 0
+    let b1: SourceMapBuilder = SourceMapBuilder.new(.None)
+    let s1: u32 = b1.add_source(.Some("orig.js"), .None)
+    let _ = b1.add_raw(0u32, 0u32, 10u32, 5u32, .Some(s1), .None, false)
+    let _ = b1.add_raw(0u32, 6u32, 10u32, 12u32, .Some(s1), .None, false)
+    let m1: SourceMap = b1.into_sourcemap()
+
+    let b2: SourceMapBuilder = SourceMapBuilder.new(.None)
+    let s2: u32 = b2.add_source(.Some("mid.js"), .None)
+    let _ = b2.add_raw(2u32, 4u32, 0u32, 0u32, .Some(s2), .None, false)
+    let m2: SourceMap = b2.into_sourcemap()
+
+    m1.adjust_mappings(m2)
+    assert m1.get_token_count() == 2u32
+    let .Some(at0) = m1.lookup_token(2u32, 4u32) else { assert false; return }
+    assert at0.get_src() == (10u32, 5u32)
+    let .Some(at1) = m1.lookup_token(2u32, 10u32) else { assert false; return }
+    assert at1.get_src() == (10u32, 12u32)
+}
+
+test "detector_refs_paths_and_json_escapes" {
+    assert locate_sourcemap_reference("foo();\n//# sourceMappingURL=foo.js.map")? == .Some(.Ref("foo.js.map"))
+    assert locate_sourcemap_reference("foo();\n//@ sourceMappingURL=old.js.map")? == .Some(.LegacyRef("old.js.map"))
+    assert locate_sourcemap_reference("foo();\n// nothing")?.is_none()
+
+    assert is_sourcemap_slice("{\"version\":3,\"sources\":[\"a.js\"],\"mappings\":\"AAAA\"}")
+    assert is_sourcemap_slice(")]}'\n{\"version\":3,\"sections\":[]}")
+    assert !is_sourcemap_slice("{\"sources\":[\"a.js\"]}")
+    assert !is_sourcemap_slice("not json")
+
+    assert make_relative_path("/foo/bar/baz.js", "/foo/baz.map") == "../baz.map"
+    assert make_relative_path("/foo/bar/baz.js", "/foo/bar/baz.map") == "baz.map"
+    assert make_relative_path("blah/foo.txt", "foo.js") == "../foo.js"
+
+    // JSON string escapes including UTF-16 surrogate pair (\uD83D\uDC4C = "👌") and escaped mappings
+    let esc_json: str = "{\"version\":3,\"file\":\"a\\\"b\\\\c.js\",\"sources\":[\"s\\u002F1.js\"],\"sourcesContent\":[\"line1\\n\\uD83D\\uDC4C\\tline2\"],\"names\":[\"f\\u00f4o\",42],\"mappings\":\"AA\\u0041A\"}"
+    let sm: SourceMap = SourceMap.from_str(esc_json)?
+    assert sm.get_file() == .Some("a\"b\\c.js")
+    assert sm.get_source_name(0u32) == .Some("s/1.js")
+    assert sm.get_source_contents(0u32) == .Some("line1\n👌\tline2")
+    assert sm.get_name(0u32) == .Some("fôo")
+    assert sm.get_name(1u32) == .Some("42")
+    assert sm.get_token_count() == 1u32
+}
+
+test "error_cases_bad_segments_refs_and_incompatible_kind" {
+    // 2-field segment
+    let e2: Result<SourceMap, SourceMapError> = try SourceMap.from_str("{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"AA\"}")
+    assert e2 is .Err(.BadSegmentSize { count: 2u32 })
+
+    // 3-field segment
+    let e3: Result<SourceMap, SourceMapError> = try SourceMap.from_str("{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"AAA\"}")
+    assert e3 is .Err(.BadSegmentSize { count: 3u32 })
+
+    // 6-field segment
+    let e6: Result<SourceMap, SourceMapError> = try SourceMap.from_str("{\"version\":3,\"sources\":[\"a.js\"],\"names\":[\"n\"],\"mappings\":\"AAAAAA\"}")
+    assert e6 is .Err(.BadSegmentSize { count: 6u32 })
+
+    // Out-of-bounds source reference
+    let es: Result<SourceMap, SourceMapError> = try SourceMap.from_str("{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"AAAA\"}")
+    assert es is .Err(.BadSourceReference { id: 0u32 })
+
+    // Out-of-bounds name reference
+    let en: Result<SourceMap, SourceMapError> = try SourceMap.from_str("{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"AAAAA\"}")
+    assert en is .Err(.BadNameReference { id: 0u32 })
+
+    // Incompatible map kind
+    let idx_json: str = "{\"version\":3,\"sections\":[]}"
+    let ri: Result<SourceMap, SourceMapError> = try SourceMap.from_str(idx_json)
+    assert ri is .Err(.IncompatibleSourceMap)
+
+    let reg_json: str = "{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"\"}"
+    let rr: Result<SourceMapIndex, SourceMapError> = try SourceMapIndex.from_str(reg_json)
+    assert rr is .Err(.IncompatibleSourceMap)
+}
+
+test "unsorted_mappings_and_unmapped_1field_segments" {
+    // Line 0 has col 10 then col 2 (negative delta -8) + 1-field unmapped segment at col 6
+    // Encoded deltas: 10 (U), 0 (A), 1 (C), 0 (A) -> "UACA"; -8 (R), 0 (A), 0 (A), 2 (E) -> "RAAE"; +4 (I) -> "I"
+    let input: str = "{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"UACA,RAAE,I\"}"
+    let sm: SourceMap = SourceMap.from_str(input)?
+    assert sm.get_token_count() == 3u32
+
+    // After sorting by (dst_line, dst_col): col 2, col 6 (unmapped), col 10
+    let .Some(t0) = sm.get_token(0u64) else { assert false; return }
+    assert t0.get_dst() == (0u32, 2u32) && t0.get_src() == (1u32, 2u32)
+
+    let .Some(t1) = sm.get_token(1u64) else { assert false; return }
+    assert t1.get_dst() == (0u32, 6u32) && !t1.has_source() && t1.get_src_id() == NO_ID
+
+    let .Some(t2) = sm.get_token(2u64) else { assert false; return }
+    assert t2.get_dst() == (0u32, 10u32) && t2.get_src() == (1u32, 0u32)
+}
+
+test "nested_indexed_sourcemap_and_duplicate_source_names" {
+    // Nested SourceMapIndex inside a section + same source name with different contents
+    let nested_json: str = "{\"version\":3,\"file\":\"outer.js\",\"sections\":[{\"offset\":{\"line\":5,\"column\":2},\"map\":{\"version\":3,\"sections\":[{\"offset\":{\"line\":1,\"column\":3},\"map\":{\"version\":3,\"sources\":[\"dup.ts\"],\"sourcesContent\":[\"v2\"],\"names\":[\"innerFn\"],\"mappings\":\"AAAA,KAAKA\"}}]}},{\"offset\":{\"line\":0,\"column\":0},\"map\":{\"version\":3,\"sources\":[\"dup.ts\"],\"sourcesContent\":[\"v1\"],\"names\":[\"outerFn\"],\"mappings\":\"AAAA,GAAIA\"}}]}"
+    let smi: SourceMapIndex = SourceMapIndex.from_str(nested_json)?
+    // Out-of-order sections must be sorted by offset: (0,0) first, (5,2) second
+    assert smi.sections[0].get_offset() == (0u32, 0u32)
+    assert smi.sections[1].get_offset() == (5u32, 2u32)
+
+    // Direct lookup into nested index at (6, 3) -> inner line 1, col 3 -> sub line 0, col 0
+    let .Some(t_dir) = smi.lookup_token(6u32, 3u32) else { assert false; return }
+    assert t_dir.get_source_name() == .Some("dup.ts") && t_dir.get_src() == (0u32, 0u32)
+    let .Some(t_dir2) = smi.lookup_token(6u32, 8u32) else { assert false; return }
+    assert t_dir2.get_name() == .Some("innerFn")
+
+    // Flatten preserves both distinct (name, contents) entries
+    let flat: SourceMap = smi.flatten()?
+    assert flat.get_source_count() == 2u32
+    assert flat.get_source_contents(0u32) == .Some("v1")
+    assert flat.get_source_contents(1u32) == .Some("v2")
+    let .Some(tf) = flat.lookup_token(6u32, 8u32) else { assert false; return }
+    assert tf.get_name() == .Some("innerFn")
+    assert tf.get_dst() == (6u32, 8u32)
+}
+
+test "sourcemap_index_json_roundtrip_with_debug_id" {
+    let input: str = "{\"version\":3,\"file\":\"bundle.js\",\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"map\":{\"version\":3,\"sources\":[\"a.js\"],\"names\":[\"f\"],\"mappings\":\"AAAAA\"}},{\"offset\":{\"line\":2,\"column\":0},\"url\":\"chunk.js.map\"}],\"debugId\":\"fedcba9876543210fedcba9876543210\"}"
+    let smi: SourceMapIndex = SourceMapIndex.from_str(input)?
+    let out: str = smi.to_json_str()
+    assert out.contains("\"debugId\":\"fedcba98-7654-3210-fedc-ba9876543210\"")
+    assert !out.contains("debug_id")
+
+    let smi2: SourceMapIndex = SourceMapIndex.from_str(out)?
+    assert smi2 == smi
+}
+
+test "json_depth_limit_invalid_escapes_and_trailing_garbage" {
+    // Deeply nested unknown value triggers DepthLimitExceeded without stack overflow
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_str("{\"version\":3,\"sources\":[],\"mappings\":\"\",\"x\":")
+    let i: u64 = 0u64
+    while i < 70u64 {
+        deep.push_byte(91u8) // '['
+        i += 1u64
+    }
+    i = 0u64
+    while i < 70u64 {
+        deep.push_byte(93u8) // ']'
+        i += 1u64
+    }
+    deep.push_byte(125u8)
+    let r_deep: Result<DecodedMap, SourceMapError> = try decode_slice(deep.view_of())
+    assert r_deep is .Err(.DepthLimitExceeded { .. })
+
+    // Lone high surrogate rejected
+    let bad_surr: str = "{\"version\":3,\"file\":\"\\uD83D\",\"sources\":[],\"mappings\":\"\"}"
+    let r_surr: Result<DecodedMap, SourceMapError> = try decode_str(bad_surr)
+    assert r_surr is .Err(.InvalidEscape { .. })
+
+    // Lone low surrogate rejected
+    let bad_lo: str = "{\"version\":3,\"file\":\"\\uDC00\",\"sources\":[],\"mappings\":\"\"}"
+    let r_lo: Result<DecodedMap, SourceMapError> = try decode_str(bad_lo)
+    assert r_lo is .Err(.InvalidEscape { .. })
+
+    // Trailing garbage after root object rejected
+    let trailing: str = "{\"version\":3,\"sources\":[],\"mappings\":\"\"} trailing"
+    let r_tr: Result<DecodedMap, SourceMapError> = try decode_str(trailing)
+    assert r_tr is .Err(.InvalidJson { .. })
+}
+
+test "decoded_map_api_regular_and_index" {
+    let reg: DecodedMap = decode_str("{\"version\":3,\"file\":\"r.js\",\"sources\":[\"s.js\"],\"names\":[\"n\"],\"mappings\":\"AAAAA\"}")?
+    assert reg.is_regular()
+    assert !reg.is_index()
+    assert reg.get_file() == .Some("r.js")
+    assert reg.get_debug_id().is_none()
+    let did: DebugId = DebugId.parse("01234567-89ab-cdef-0123-456789abcdef")?
+    reg.set_debug_id(.Some(did))
+    assert reg.get_debug_id() == .Some(did)
+    let .Some(rt) = reg.lookup_token(0u32, 0u32) else { assert false; return }
+    assert rt.get_name() == .Some("n")
+    let raw_out: Vec<u8> = reg.to_json_bytes()
+    let reg2: DecodedMap = decode_slice(raw_out.view_of())?
+    assert reg2.get_debug_id() == .Some(did)
+
+    let idx: DecodedMap = decode_str("{\"version\":3,\"file\":\"i.js\",\"sections\":[{\"offset\":{\"line\":1,\"column\":0},\"map\":{\"version\":3,\"sources\":[\"a.js\"],\"names\":[\"k\"],\"mappings\":\"AAAAA\"}}]}")?
+    assert idx.is_index()
+    assert idx.get_file() == .Some("i.js")
+    let .Some(it) = idx.lookup_token(1u32, 0u32) else { assert false; return }
+    assert it.get_name() == .Some("k")
+    let flat: SourceMap = idx.into_sourcemap()?
+    let .Some(ft) = flat.lookup_token(1u32, 0u32) else { assert false; return }
+    assert ft.get_dst() == (1u32, 0u32) && ft.get_name() == .Some("k")
+}
+
+test "js_identifier_and_unicode_helpers" {
+    assert is_valid_js_identifier("foo_$123")
+    assert !is_valid_js_identifier("")
+    assert !is_valid_js_identifier(" foo")
+    assert !is_valid_js_identifier("foo ")
+    assert !is_valid_js_identifier("[123]")
+    assert !is_valid_js_identifier("foo.bar")
+    assert is_valid_js_identifier("한글변수")
+    assert is_valid_js_identifier("变量名")
+    assert is_valid_js_identifier("ひらがな")
+
+    assert get_js_token("foo ") == .Some("foo")
+    assert get_js_token("  f _hi") == .Some("f")
+    assert get_js_token("foo.bar") == .Some("foo")
+    assert get_js_token("[foo,bar]").is_none()
+    assert get_js_token("결제사_연결():De") == .Some("결제사_연결")
+    assert get_js_token("变量名123") == .Some("变量名123")
+}

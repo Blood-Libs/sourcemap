@@ -1,0 +1,53 @@
+/// Error taxonomy for ECMA-426 / Source Map Revision 3 parsing, VLQ decoding,
+/// index flattening, and data-URL handling.
+///
+/// All error values are `@derive(Copy, Eq, Show)` and allocate zero heap memory so
+/// zero-allocation VLQ codecs and `@budget(max_heap_allocs: 0)` tests stay
+/// allocation-free even on failure paths.
+namespace sourcemap
+
+/// All recoverable failure modes across VLQ decoding, JSON/SourceMap parsing,
+/// index flattening, DebugId parsing, and Data URL decoding.
+@derive(Copy, Eq, Show)
+pub enum SourceMapError {
+    /// Syntax error or unexpected token while parsing source map JSON at byte `offset`.
+    InvalidJson { pub offset: u64 }
+    /// Input ended unexpectedly at byte `offset`.
+    UnexpectedEof { pub offset: u64 }
+    /// String payload contained invalid UTF-8 at byte `offset`.
+    InvalidUtf8 { pub offset: u64 }
+    /// JSON string contained an invalid escape sequence or unpaired surrogate at byte `offset`.
+    InvalidEscape { pub offset: u64 }
+    /// Source map `version` field was present but not equal to `3`.
+    UnsupportedVersion { pub version: u32 }
+    /// Source map object did not specify the required `"version": 3` field.
+    MissingVersion
+    /// Anti-XSSI junk header (`)]}'`) had a bare `\r` not followed by `\n` at byte `offset`.
+    InvalidHeader { pub offset: u64 }
+    /// Non-Base64 byte encountered in a VLQ or range-mapping stream at byte `offset`.
+    InvalidBase64 { pub byte: u8, pub offset: u64 }
+    /// Attempted to decode a VLQ from an empty slice or past end-of-slice.
+    VlqNoValues
+    /// VLQ integer exceeded bit-width bounds (shift >= 64 for `i64` or >= 32 for `i32`).
+    VlqOverflow
+    /// VLQ sequence ended while the continuation bit (`0x20`) was still set.
+    VlqTruncated
+    /// A mapping segment contained an invalid number of VLQ fields (expected 1, 4, or 5).
+    BadSegmentSize { pub count: u32 }
+    /// A mapping segment referenced an out-of-range source index.
+    BadSourceReference { pub id: u32 }
+    /// A mapping segment referenced an out-of-range name index.
+    BadNameReference { pub id: u32 }
+    /// Decoded map kind did not match the requested type (e.g., Index passed to `SourceMap.from_slice`).
+    IncompatibleSourceMap
+    /// An indexed source map section has no embedded map (only an external URL) and cannot be flattened.
+    CannotFlatten
+    /// Provided `data:` URL did not match `data:application/json[;charset=utf-?8];base64,<payload>`.
+    InvalidDataUrl
+    /// Provided `debugId` / `debug_id` was not a valid 128-bit hex UUID.
+    InvalidDebugId
+    /// Output buffer supplied to a fixed-buffer encoder was too small.
+    BufferTooSmall
+    /// JSON nesting depth exceeded configured safety limit (anti-DoS).
+    DepthLimitExceeded { pub max_depth: u32 }
+}

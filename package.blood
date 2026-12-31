@@ -1,0 +1,12 @@
+/// Pure Blood implementation of ECMA-426 / Source Map Revision 3:
+/// Base64 VLQ codec, streaming single-pass decoder, Indexed Source Maps (`sections` + `flatten`),
+/// `SourceView` (UTF-16 column slicing & function-name resolution), `SourceMapBuilder`,
+/// and canonical JSON serializer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "sourcemap"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

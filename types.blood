@@ -1,0 +1,1460 @@
+/// Core ECMA-426 / Source Map Revision 3 data types:
+/// `RawToken`, `Token`, `RawSource`, `SourceMap`, `SourceMapSection`, `SourceMapIndex`,
+/// `DecodedMap`, `SourceMapRef`, `RewriteOptions`, O(1)+O(log K) `lookup_token`,
+/// `flatten`, `adjust_mappings`, `rewrite`, and `make_relative_path`.
+namespace sourcemap
+
+/// Sentinel value (`std.u32.MAX`) indicating an unmapped source, line, column, or name ID.
+pub const NO_ID: u32 = 4294967295u32
+
+/// Maximum `dst_line` for which an O(1) dense `line_starts` lookup table is built.
+/// Above this threshold `lookup_token` transparently falls back to global binary search.
+priv const MAX_LINE_INDEX: u32 = 262144u32
+
+/// Compact, copyable raw mapping token with zero heap allocation and zero `Option` overhead.
+///
+/// Missing source/name positions are encoded with the sentinel `NO_ID` (`std.u32.MAX`),
+/// matching `getsentry/rust-sourcemap`'s `RawToken`.
+@derive(Copy, Eq, Show)
+pub struct RawToken {
+    /// Destination (generated/minified) 0-indexed line number.
+    pub dst_line: u32
+    /// Destination (generated/minified) 0-indexed column number.
+    pub dst_col: u32
+    /// Original source 0-indexed line number (`NO_ID` if unmapped).
+    pub src_line: u32
+    /// Original source 0-indexed column number (`NO_ID` if unmapped).
+    pub src_col: u32
+    /// Index into `SourceMap.sources` (`NO_ID` if unmapped).
+    pub src_id: u32
+    /// Index into `SourceMap.names` (`NO_ID` if unnamed).
+    pub name_id: u32
+    /// True if this token represents a TC39 range mapping.
+    pub is_range: bool
+}
+
+/// Resolved token returned by `lookup_token` / `get_token`, borrowing source and name strings
+/// directly from the owning `SourceMap` with zero heap allocation.
+pub struct Token {
+    pub raw: RawToken
+    pub idx: u64
+    pub offset: u32
+    pub source_name: Option<view str>
+    pub name: Option<view str>
+    pub source_ignored: bool
+}
+
+/// Returns the destination (generated) 0-indexed line number.
+@inline
+pub fn Token.get_dst_line(t: Token) -> u32 {
+    t.raw.dst_line
+}
+
+/// Returns the destination (generated) 0-indexed column number.
+@inline
+pub fn Token.get_dst_col(t: Token) -> u32 {
+    t.raw.dst_col
+}
+
+/// Returns the destination `(dst_line, dst_col)` pair.
+@inline
+pub fn Token.get_dst(t: Token) -> (u32, u32) {
+    (t.raw.dst_line, t.raw.dst_col)
+}
+
+/// Returns the original source 0-indexed line number (`NO_ID` if unmapped).
+@inline
+pub fn Token.get_src_line(t: Token) -> u32 {
+    t.raw.src_line
+}
+
+/// Returns the original source 0-indexed column number (`NO_ID` if unmapped).
+/// For range tokens, adds the range column offset with saturation.
+@inline
+pub fn Token.get_src_col(t: Token) -> u32 {
+    if t.raw.src_col == NO_ID || t.offset == 0u32 {
+        t.raw.src_col
+    } else {
+        let sum: u64 = t.raw.src_col.to_u64() + t.offset.to_u64()
+        if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
+    }
+}
+
+/// Returns the original source `(src_line, src_col)` pair.
+@inline
+pub fn Token.get_src(t: Token) -> (u32, u32) {
+    (t.get_src_line(), t.get_src_col())
+}
+
+/// Returns the source index (`NO_ID` if unmapped).
+@inline
+pub fn Token.get_src_id(t: Token) -> u32 {
+    t.raw.src_id
+}
+
+/// Returns true if this token maps to an original source file.
+@inline
+pub fn Token.has_source(t: Token) -> bool {
+    t.raw.src_id != NO_ID
+}
+
+/// Returns the resolved source file name (including `sourceRoot` prefix when applicable).
+@inline
+pub fn Token.get_source_name(t: Token) -> Option<view str> from { t } {
+    t.source_name
+}
+
+/// Returns the original symbol name associated with this token, if any.
+@inline
+pub fn Token.get_name(t: Token) -> Option<view str> from { t } {
+    t.name
+}
+
+/// Returns true if this token has an associated symbol name.
+@inline
+pub fn Token.has_name(t: Token) -> bool {
+    t.name is .Some(_)
+}
+
+/// Returns the name index (`NO_ID` if unnamed).
+@inline
+pub fn Token.get_name_id(t: Token) -> u32 {
+    t.raw.name_id
+}
+
+/// Returns true if this token is a TC39 range mapping token.
+@inline
+pub fn Token.is_range(t: Token) -> bool {
+    t.raw.is_range
+}
+
+/// Returns true if the token's source file is listed in `ignoreList` / `x_google_ignoreList`.
+@inline
+pub fn Token.is_source_ignored(t: Token) -> bool {
+    t.source_ignored
+}
+
+/// Returns the underlying copyable `RawToken`.
+@inline
+pub fn Token.get_raw_token(t: Token) -> RawToken {
+    t.raw
+}
+
+/// Returns the 0-based index of this token inside its `SourceMap`.
+@inline
+pub fn Token.index(t: Token) -> u64 {
+    t.idx
+}
+
+/// An original source entry stored inside a `SourceMap`.
+@derive(Eq)
+pub struct RawSource {
+    /// Resolved source file name (with `sourceRoot` applied, if set).
+    pub name: Option<str>
+    /// Original unprefixed source file name as stored in JSON `sources`.
+    pub original_name: Option<str>
+    /// Original source text from `sourcesContent`, if present.
+    pub contents: Option<str>
+    /// True if this source index appeared in `ignoreList` or `x_google_ignoreList`.
+    pub ignored: bool
+}
+
+/// Returns a `SourceView` over this source's contents, if available.
+pub fn RawSource.contents_view(src: RawSource) -> Option<SourceView> {
+    if src.contents is .Some(c) {
+        .Some(SourceView.from_str(c))
+    } else {
+        .None
+    }
+}
+
+/// Options controlling `SourceMap.rewrite`.
+pub struct RewriteOptions {
+    /// If true, symbol names are preserved in the rewritten source map.
+    pub with_names: bool = true
+    /// If true, `sourcesContent` entries are preserved in the rewritten source map.
+    pub with_source_contents: bool = true
+    /// Optional prefixes to strip from source names; `"~"` strips the common absolute prefix.
+    pub strip_prefixes: Vec<str> = []
+}
+
+/// Default `RewriteOptions` (keeps names and source contents, strips no prefixes).
+pub fn RewriteOptions.default() -> RewriteOptions {
+    RewriteOptions {
+        with_names: true,
+        with_source_contents: true,
+        strip_prefixes: [],
+    }
+}
+
+/// Reference to a source map located in a JavaScript file comment (`//#` or legacy `//@`).
+@derive(Eq, Show)
+pub enum SourceMapRef {
+    /// Standard `//# sourceMappingURL=<url>` reference.
+    Ref(str)
+    /// Legacy `//@ sourceMappingURL=<url>` reference.
+    LegacyRef(str)
+}
+
+/// Returns the URL payload of a `SourceMapRef`.
+pub fn SourceMapRef.get_url(r: SourceMapRef) -> view str from { r } {
+    match r {
+        .Ref(u) => u,
+        .LegacyRef(u) => u,
+    }
+}
+
+/// Decodes an embedded `data:` URL source map if this reference points to one.
+pub fn SourceMapRef.get_embedded_sourcemap(r: SourceMapRef) -> Option<DecodedMap> fails { SourceMapError } {
+    let url: view str = r.get_url()
+    if url.starts_with("data:") {
+        .Some(decode_data_url(url)?)
+    } else {
+        .None
+    }
+}
+
+/// Applies `sourceRoot` prefixing matching `getsentry/rust-sourcemap`'s `SourceMap::prefix_source`.
+pub fn prefix_source(source_root: str, source: str) -> str {
+    let root: view str = if source_root.ends_with("/") {
+        source_root[0u64..source_root.len() - 1u64]
+    } else {
+        source_root[0u64..source_root.len()]
+    }
+    let is_abs_or_url: bool = !source.is_empty()
+        && (source.starts_with("/")
+            || source.starts_with("http:")
+            || source.starts_with("https:"))
+    if is_abs_or_url {
+        source.clone()
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root.len() + 1u64 + source.len())
+        out.push_str(root)
+        out.push_byte(47u8)
+        out.push_str(source)
+        out.into_str() ?? ""
+    }
+}
+
+/// Sorts a token vector by `(dst_line, dst_col)` stably using adaptive radix sort on packed `u64` keys.
+pub fn sort_raw_tokens(mut tokens: Vec<RawToken>) {
+    tokens.sort_by_key { t => (t.dst_line.to_u64() << 32u64) | t.dst_col.to_u64() }
+}
+
+/// Builds the dense `line_starts` index (`line_starts[L]` = first token index with `dst_line >= L`).
+///
+/// Returns an empty vector if `tokens` is empty or `max_line > MAX_LINE_INDEX`, causing
+/// `lookup_token` to fall back to global binary search.
+pub fn build_line_starts(tokens: [RawToken]) -> Vec<u32> {
+    let n: u64 = tokens.len()
+    if n == 0u64 || n > 4294967294u64 {
+        return []
+    }
+    let max_line: u32 = tokens[n - 1u64].dst_line
+    if max_line > MAX_LINE_INDEX {
+        return []
+    }
+    let table_len: u64 = max_line.to_u64() + 2u64
+    let ls: Vec<u32> = Vec.with_capacity<u32>(table_len)
+    let cur_line: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let tl: u64 = tokens[i].dst_line.to_u64()
+        while cur_line <= tl {
+            ls.push(i.to_u32())
+            cur_line += 1u64
+        }
+        i += 1u64
+    }
+    while cur_line < table_len {
+        ls.push(n.to_u32())
+        cur_line += 1u64
+    }
+    ls
+}
+
+/// Represents a decoded regular (non-indexed) ECMA-426 / Source Map Revision 3 map.
+@derive(Eq)
+pub struct SourceMap {
+    pub file: Option<str>
+    pub tokens: Vec<RawToken>
+    pub line_starts: Vec<u32>
+    pub names: Vec<str>
+    pub source_root: Option<str>
+    pub sources: Vec<RawSource>
+    pub debug_id: Option<DebugId>
+}
+
+/// Constructs a `SourceMap` from pre-sorted raw tokens (internal fast constructor).
+pub fn SourceMap.from_parts_sorted(
+    move file: Option<str>,
+    move tokens: Vec<RawToken>,
+    move names: Vec<str>,
+    move sources: Vec<RawSource>,
+    move source_root: Option<str>,
+    debug_id: Option<DebugId>,
+) -> SourceMap {
+    let line_starts: Vec<u32> = build_line_starts(tokens.view_of())
+    let sm: SourceMap = SourceMap {
+        file: move file,
+        tokens: move tokens,
+        line_starts: move line_starts,
+        names: move names,
+        source_root: .None,
+        sources: move sources,
+        debug_id,
+    }
+    if source_root is .Some(sr) {
+        sm.set_source_root(.Some(move sr))
+    }
+    sm
+}
+
+/// Constructs a `SourceMap` from raw components, sorting tokens by `(dst_line, dst_col)`
+/// and building the O(1) line index.
+pub fn SourceMap.new(
+    move file: Option<str>,
+    move tokens: Vec<RawToken>,
+    move names: Vec<str>,
+    move sources: Vec<RawSource>,
+) -> SourceMap {
+    let sorted: bool = true
+    let i: u64 = 1u64
+    let n: u64 = tokens.len()
+    while i < n {
+        let prev: RawToken = tokens[i - 1u64]
+        let cur: RawToken = tokens[i]
+        if cur.dst_line < prev.dst_line || (cur.dst_line == prev.dst_line && cur.dst_col < prev.dst_col) {
+            sorted = false
+            break
+        }
+        i += 1u64
+    }
+    if !sorted {
+        sort_raw_tokens(mut tokens)
+    }
+    SourceMap.from_parts_sorted(move file, move tokens, move names, move sources, .None, .None)
+}
+
+/// Returns the generated file name, if present.
+pub fn SourceMap.get_file(sm: SourceMap) -> Option<view str> from { sm } {
+    if sm.file is .Some(f) { .Some(f) } else { .None }
+}
+
+/// Updates the generated file name.
+pub fn SourceMap.set_file(mut sm: SourceMap, move value: Option<str>) {
+    sm.file = move value
+}
+
+/// Returns the `sourceRoot` string, if present.
+pub fn SourceMap.get_source_root(sm: SourceMap) -> Option<view str> from { sm } {
+    if sm.source_root is .Some(sr) { .Some(sr) } else { .None }
+}
+
+/// Sets `sourceRoot` and recomputes resolved source names matching `rust-sourcemap`.
+pub fn SourceMap.set_source_root(mut sm: SourceMap, move value: Option<str>) {
+    sm.source_root = move value
+    let use_root: bool = if sm.source_root is .Some(sr) { !sr.is_empty() } else { false }
+    if use_root {
+        let root_str: str = match sm.source_root {
+            .Some(sr) => sr.clone(),
+            .None => "",
+        }
+        let i: u64 = 0u64
+        let n: u64 = sm.sources.len()
+        while i < n {
+            if sm.sources[i].original_name is .Some(orig) {
+                let prefixed: str = prefix_source(root_str, orig)
+                sm.sources[i].name = .Some(move prefixed)
+            } else {
+                sm.sources[i].name = .None
+            }
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        let n: u64 = sm.sources.len()
+        while i < n {
+            sm.sources[i].name = sm.sources[i].original_name.clone()
+            i += 1u64
+        }
+    }
+}
+
+/// Returns the embedded Sentry `DebugId`, if present.
+@inline
+pub fn SourceMap.get_debug_id(sm: SourceMap) -> Option<DebugId> {
+    sm.debug_id
+}
+
+/// Sets or clears the `DebugId`.
+@inline
+pub fn SourceMap.set_debug_id(mut sm: SourceMap, debug_id: Option<DebugId>) {
+    sm.debug_id = debug_id
+}
+
+/// Returns the number of decoded mapping tokens.
+@inline
+pub fn SourceMap.get_token_count(sm: SourceMap) -> u32 {
+    sm.tokens.len().to_u32()
+}
+
+/// Returns the number of original sources.
+@inline
+pub fn SourceMap.get_source_count(sm: SourceMap) -> u32 {
+    sm.sources.len().to_u32()
+}
+
+/// Returns the number of symbol names.
+@inline
+pub fn SourceMap.get_name_count(sm: SourceMap) -> u32 {
+    sm.names.len().to_u32()
+}
+
+/// Returns true if the source map has at least one name.
+@inline
+pub fn SourceMap.has_names(sm: SourceMap) -> bool {
+    !sm.names.is_empty()
+}
+
+/// Returns the raw token slice.
+@inline
+pub fn SourceMap.raw_tokens(sm: SourceMap) -> [RawToken] from { sm } {
+    sm.tokens.view_of()
+}
+
+/// Returns the resolved name of source `idx`, if in bounds and non-null.
+pub fn SourceMap.get_source_name(sm: SourceMap, idx: u32) -> Option<view str> from { sm } {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() {
+        return .None
+    }
+    if sm.sources[i].name is .Some(s) { .Some(s) } else { .None }
+}
+
+/// Returns the original (unprefixed) name of source `idx`, if in bounds and non-null.
+pub fn SourceMap.get_original_source_name(sm: SourceMap, idx: u32) -> Option<view str> from { sm } {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() {
+        return .None
+    }
+    if sm.sources[i].original_name is .Some(s) { .Some(s) } else { .None }
+}
+
+/// Returns the source contents string for source `idx`, if present.
+pub fn SourceMap.get_source_contents(sm: SourceMap, idx: u32) -> Option<view str> from { sm } {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() {
+        return .None
+    }
+    if sm.sources[i].contents is .Some(c) { .Some(c) } else { .None }
+}
+
+/// Returns a `SourceView` over source `idx`'s contents, if present.
+pub fn SourceMap.get_source_view(sm: SourceMap, idx: u32) -> Option<SourceView> {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() {
+        return .None
+    }
+    sm.sources[i].contents_view()
+}
+
+/// Returns true if source `idx` is in the source map's `ignoreList`.
+@inline
+pub fn SourceMap.is_source_ignored(sm: SourceMap, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() { false } else { sm.sources[i].ignored }
+}
+
+/// Returns all ignored source indices in ascending order.
+pub fn SourceMap.ignore_list(sm: SourceMap) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    let n: u64 = sm.sources.len()
+    while i < n {
+        if sm.sources[i].ignored {
+            out.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Updates the name of an existing source entry `idx`.
+pub fn SourceMap.set_source_name(mut sm: SourceMap, idx: u32, move value: str) {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() { return }
+    let resolved: str = if sm.source_root is .Some(sr) {
+        if sr.is_empty() { value.clone() } else { prefix_source(sr, value) }
+    } else {
+        value.clone()
+    }
+    sm.sources[i].original_name = .Some(move value)
+    sm.sources[i].name = .Some(move resolved)
+}
+
+/// Sets or clears the source contents of an existing source entry `idx`.
+pub fn SourceMap.set_source_contents(mut sm: SourceMap, idx: u32, move value: Option<str>) {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() { return }
+    sm.sources[i].contents = move value
+}
+
+/// Marks or unmarks an existing source entry `idx` as ignored.
+pub fn SourceMap.set_source_ignored(mut sm: SourceMap, idx: u32, ignored: bool) {
+    let i: u64 = idx.to_u64()
+    if i >= sm.sources.len() { return }
+    sm.sources[i].ignored = ignored
+}
+
+/// Returns the symbol name at index `idx`, if in bounds.
+@inline
+pub fn SourceMap.get_name(sm: SourceMap, idx: u32) -> Option<view str> from { sm } {
+    let i: u64 = idx.to_u64()
+    if i >= sm.names.len() { .None } else { .Some(sm.names[i]) }
+}
+
+/// Removes all names from the source map.
+pub fn SourceMap.remove_names(mut sm: SourceMap) {
+    sm.names.clear()
+}
+
+/// Resolves a token index `idx` and optional range `offset` into a zero-allocation `Token`.
+@inline
+priv fn resolve_token(sm: SourceMap, idx: u64, offset: u32) -> Token from { sm } {
+    let raw: RawToken = sm.tokens[idx]
+    let source_name: Option<view str> = if raw.src_id == NO_ID {
+        .None
+    } else {
+        sm.get_source_name(raw.src_id)
+    }
+    let name: Option<view str> = if raw.name_id == NO_ID {
+        .None
+    } else {
+        sm.get_name(raw.name_id)
+    }
+    let source_ignored: bool = if raw.src_id == NO_ID {
+        false
+    } else {
+        sm.is_source_ignored(raw.src_id)
+    }
+    Token {
+        raw,
+        idx,
+        offset,
+        source_name,
+        name,
+        source_ignored,
+    }
+}
+
+/// Returns the resolved `Token` at index `idx`, if in bounds.
+pub fn SourceMap.get_token(sm: SourceMap, idx: u64) -> Option<Token> from { sm } {
+    if idx >= sm.tokens.len() {
+        return .None
+    }
+    .Some(resolve_token(sm, idx, 0u32))
+}
+
+/// Internal index lookup matching `rust-sourcemap`'s `greatest_lower_bound` bit-for-bit:
+/// returns the index of the first token matching `(line, col)` exactly, or else the
+/// greatest token with `(dst_line, dst_col) < (line, col)`, or `.None` if none exists.
+@inline
+pub fn SourceMap.lookup_token_index(sm: SourceMap, line: u32, col: u32) -> Option<u64> {
+    let n: u64 = sm.tokens.len()
+    if n == 0u64 {
+        return .None
+    }
+    let ls_len: u64 = sm.line_starts.len()
+    if ls_len >= 2u64 {
+        let max_line: u64 = ls_len - 2u64
+        let l64: u64 = line.to_u64()
+        if l64 > max_line {
+            return .Some(n - 1u64)
+        }
+        let lo: u64 = sm.line_starts[l64].to_u64()
+        let hi: u64 = sm.line_starts[l64 + 1u64].to_u64()
+        if lo == hi || col < sm.tokens[lo].dst_col {
+            if lo == 0u64 {
+                return .None
+            }
+            return .Some(lo - 1u64)
+        }
+        // Binary search (lower_bound) for `col` within `tokens[lo..hi]`
+        let left: u64 = lo
+        let right: u64 = hi
+        while left < right {
+            let mid: u64 = left + ((right - left) >> 1u64)
+            if sm.tokens[mid].dst_col < col {
+                left = mid + 1u64
+            } else {
+                right = mid
+            }
+        }
+        if left < hi && sm.tokens[left].dst_col == col {
+            return .Some(left)
+        }
+        return .Some(left - 1u64)
+    }
+
+    // Fallback global binary search when `max_line > MAX_LINE_INDEX`
+    let left: u64 = 0u64
+    let right: u64 = n
+    while left < right {
+        let mid: u64 = left + ((right - left) >> 1u64)
+        let t: RawToken = sm.tokens[mid]
+        if t.dst_line < line || (t.dst_line == line && t.dst_col < col) {
+            left = mid + 1u64
+        } else {
+            right = mid
+        }
+    }
+    if left < n && sm.tokens[left].dst_line == line && sm.tokens[left].dst_col == col {
+        return .Some(left)
+    }
+    if left == 0u64 {
+        return .None
+    }
+    .Some(left - 1u64)
+}
+
+/// Looks up the closest `Token` at or before 0-indexed `(line, col)`, with exact
+/// `getsentry/rust-sourcemap::SourceMap::lookup_token` semantics.
+pub fn SourceMap.lookup_token(sm: SourceMap, line: u32, col: u32) -> Option<Token> from { sm } {
+    let .Some(idx) = sm.lookup_token_index(line, col) else { return .None }
+    let raw: RawToken = sm.tokens[idx]
+    let offset: u32 = if raw.is_range && raw.dst_line == line && col >= raw.dst_col {
+        col - raw.dst_col
+    } else {
+        0u32
+    }
+    .Some(resolve_token(sm, idx, offset))
+}
+
+/// Resolves an original function name from minified position `(line, col)`, minified identifier,
+/// and the minified file's `SourceView`.
+pub fn SourceMap.get_original_function_name(
+    sm: SourceMap,
+    line: u32,
+    col: u32,
+    minified_name: str,
+    sv: SourceView,
+) -> Option<view str> from { sm } {
+    let .Some(tok) = sm.lookup_token(line, col) else { return .None }
+    sv.get_original_function_name(sm, tok, minified_name)
+}
+
+/// Rewrites and deduplicates the source map according to `options`.
+pub fn SourceMap.rewrite(sm: SourceMap, options: RewriteOptions) -> SourceMap {
+    let b: SourceMapBuilder = SourceMapBuilder.new(if sm.file is .Some(f) { .Some(f.clone()) } else { .None })
+    b.set_debug_id(sm.debug_id)
+
+    let i: u64 = 0u64
+    let n: u64 = sm.tokens.len()
+    let copy_opts: CopyTokenOptions = CopyTokenOptions {
+        with_name: options.with_names,
+        with_source_contents: options.with_source_contents,
+    }
+    while i < n {
+        let tok: Token = resolve_token(sm, i, 0u32)
+        let raw: RawToken = b.add_token(sm, tok, copy_opts)
+        if tok.source_ignored && raw.src_id != NO_ID {
+            b.add_to_ignore_list(raw.src_id)
+        }
+        i += 1u64
+    }
+
+    let prefixes: Vec<str> = []
+    let need_common: bool = false
+    let pi: u64 = 0u64
+    while pi < options.strip_prefixes.len() {
+        let p: view str = options.strip_prefixes[pi]
+        if p == "~" {
+            need_common = true
+        } else {
+            prefixes.push(p.to_owned())
+        }
+        pi += 1u64
+    }
+    if need_common {
+        let names_list: Vec<str> = []
+        let si: u64 = 0u64
+        while si < sm.sources.len() {
+            if sm.sources[si].name is .Some(sn) {
+                names_list.push(sn.clone())
+            }
+            si += 1u64
+        }
+        if find_common_prefix(names_list.view_of()) is .Some(common) {
+            prefixes.push(move common)
+        }
+    }
+    if !prefixes.is_empty() {
+        b.strip_prefixes(prefixes.view_of())
+    }
+    b.into_sourcemap()
+}
+
+/// Range helper for `SourceMap.adjust_mappings`.
+@derive(Copy)
+priv struct MappingRange {
+    pub start_line: u32
+    pub start_col: u32
+    pub end_line: u32
+    pub end_col: u32
+    pub token: RawToken
+}
+
+@inline
+priv fn pos_lt(al: u32, ac: u32, bl: u32, bc: u32) -> bool {
+    al < bl || (al == bl && ac < bc)
+}
+
+@inline
+priv fn pos_le(al: u32, ac: u32, bl: u32, bc: u32) -> bool {
+    al < bl || (al == bl && ac <= bc)
+}
+
+@inline
+priv fn pos_ge(al: u32, ac: u32, bl: u32, bc: u32) -> bool {
+    al > bl || (al == bl && ac >= bc)
+}
+
+priv fn create_ranges_by_dst(mut tokens: Vec<RawToken>) -> Vec<MappingRange> {
+    sort_raw_tokens(mut tokens)
+    let n: u64 = tokens.len()
+    let ranges: Vec<MappingRange> = Vec.with_capacity<MappingRange>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let t: RawToken = tokens[i]
+        let sl: u32 = t.dst_line
+        let sc: u32 = t.dst_col
+        let el: u32 = sl
+        let ec: u32 = std.u32.MAX
+        if i + 1u64 < n {
+            let nxt: RawToken = tokens[i + 1u64]
+            if pos_lt(nxt.dst_line, nxt.dst_col, el, ec) {
+                el = nxt.dst_line
+                ec = nxt.dst_col
+            }
+        }
+        ranges.push(MappingRange {
+            start_line: sl,
+            start_col: sc,
+            end_line: el,
+            end_col: ec,
+            token: t,
+        })
+        i += 1u64
+    }
+    ranges
+}
+
+priv fn create_ranges_by_src(mut tokens: Vec<RawToken>) -> Vec<MappingRange> {
+    tokens.sort_by_key { t => (t.src_line.to_u64() << 32u64) | t.src_col.to_u64() }
+    let n: u64 = tokens.len()
+    let ranges: Vec<MappingRange> = Vec.with_capacity<MappingRange>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let t: RawToken = tokens[i]
+        let sl: u32 = t.src_line
+        let sc: u32 = t.src_col
+        let el: u32 = sl
+        let ec: u32 = std.u32.MAX
+        if i + 1u64 < n {
+            let nxt: RawToken = tokens[i + 1u64]
+            if pos_lt(nxt.src_line, nxt.src_col, el, ec) {
+                el = nxt.src_line
+                ec = nxt.src_col
+            }
+        }
+        ranges.push(MappingRange {
+            start_line: sl,
+            start_col: sc,
+            end_line: el,
+            end_col: ec,
+            token: t,
+        })
+        i += 1u64
+    }
+    ranges
+}
+
+/// Composes `sm` with a subsequent transformation source map `adjustment`
+/// (`edited --adjustment--> intermediate --sm--> original`), matching
+/// `getsentry/rust-sourcemap::SourceMap::adjust_mappings`.
+pub fn SourceMap.adjust_mappings(mut sm: SourceMap, adjustment: SourceMap) {
+    let orig_tokens: Vec<RawToken> = std.mem.take(mut sm.tokens)
+    let orig_ranges: Vec<MappingRange> = create_ranges_by_dst(mut orig_tokens)
+    if orig_ranges.is_empty() {
+        sm.line_starts = []
+        return
+    }
+    let adj_tokens: Vec<RawToken> = adjustment.tokens.clone()
+    let adj_ranges: Vec<MappingRange> = create_ranges_by_src(mut adj_tokens)
+
+    let out: Vec<RawToken> = Vec.with_capacity<RawToken>(orig_ranges.len())
+    let oi: u64 = 0u64
+    let on: u64 = orig_ranges.len()
+    let ai: u64 = 0u64
+    let an: u64 = adj_ranges.len()
+
+    while ai < an && oi < on {
+        let adj: MappingRange = adj_ranges[ai]
+        let line_diff: i64 = adj.token.dst_line.to_i64() - adj.token.src_line.to_i64()
+        let col_diff: i64 = adj.token.dst_col.to_i64() - adj.token.src_col.to_i64()
+
+        while oi < on && pos_le(orig_ranges[oi].end_line, orig_ranges[oi].end_col, adj.start_line, adj.start_col) {
+            oi += 1u64
+        }
+        if oi >= on {
+            break
+        }
+
+        while oi < on && pos_lt(orig_ranges[oi].start_line, orig_ranges[oi].start_col, adj.end_line, adj.end_col) {
+            let orig: MappingRange = orig_ranges[oi]
+            let start_l: u32 = if pos_lt(orig.start_line, orig.start_col, adj.start_line, adj.start_col) {
+                adj.start_line
+            } else {
+                orig.start_line
+            }
+            let start_c: u32 = if pos_lt(orig.start_line, orig.start_col, adj.start_line, adj.start_col) {
+                adj.start_col
+            } else {
+                orig.start_col
+            }
+            let new_l: i64 = start_l.to_i64() + line_diff
+            let new_c: i64 = start_c.to_i64() + col_diff
+            let new_tok: RawToken = RawToken {
+                dst_line: new_l.to_u32(),
+                dst_col: new_c.to_u32(),
+                src_line: orig.token.src_line,
+                src_col: orig.token.src_col,
+                src_id: orig.token.src_id,
+                name_id: orig.token.name_id,
+                is_range: orig.token.is_range,
+            }
+            out.push(new_tok)
+            if pos_ge(orig.end_line, orig.end_col, adj.end_line, adj.end_col) {
+                break
+            }
+            oi += 1u64
+        }
+        ai += 1u64
+    }
+
+    sort_raw_tokens(mut out)
+    sm.line_starts = build_line_starts(out.view_of())
+    sm.tokens = move out
+}
+
+/// Discriminant for what map (if any) is embedded in a `SourceMapSection`.
+@derive(Copy, Eq, Show)
+pub enum SectionMapKind {
+    /// External section (only `url` specified, no embedded `map`).
+    None
+    /// Embedded regular Source Map v3 stored in `SourceMapIndex.maps[map_idx]`.
+    Regular
+    /// Embedded nested Indexed Source Map stored in `SourceMapIndex.nested_indices[map_idx]`.
+    Index
+}
+
+/// A single section descriptor in an Indexed Source Map (`sections` array).
+@derive(Eq)
+pub struct SourceMapSection {
+    pub offset_line: u32
+    pub offset_col: u32
+    pub url: Option<str>
+    pub map_kind: SectionMapKind
+    pub map_idx: u32
+}
+
+/// Creates a new `SourceMapSection` descriptor.
+pub fn SourceMapSection.new(
+    offset_line: u32,
+    offset_col: u32,
+    move url: Option<str>,
+    map_kind: SectionMapKind,
+    map_idx: u32,
+) -> SourceMapSection {
+    SourceMapSection {
+        offset_line,
+        offset_col,
+        url: move url,
+        map_kind,
+        map_idx,
+    }
+}
+
+/// Returns the section's `(offset_line, offset_col)`.
+@inline
+pub fn SourceMapSection.get_offset(s: SourceMapSection) -> (u32, u32) {
+    (s.offset_line, s.offset_col)
+}
+
+/// Returns the section's external URL, if any.
+pub fn SourceMapSection.get_url(s: SourceMapSection) -> Option<view str> from { s } {
+    if s.url is .Some(u) { .Some(u) } else { .None }
+}
+
+/// Represents an ECMA-426 Indexed Source Map (`sections`).
+///
+/// Embedded regular maps and nested indices are stored contiguously in `maps` and
+/// `nested_indices`, avoiding per-section heap boxing while preserving O(log S) lookup.
+@derive(Eq)
+pub struct SourceMapIndex {
+    pub file: Option<str>
+    pub sections: Vec<SourceMapSection>
+    pub maps: Vec<SourceMap>
+    pub nested_indices: Vec<SourceMapIndex>
+    pub debug_id: Option<DebugId>
+}
+
+/// Constructs an empty `SourceMapIndex` with optional generated `file` name.
+pub fn SourceMapIndex.new(move file: Option<str>) -> SourceMapIndex {
+    SourceMapIndex {
+        file: move file,
+        sections: [],
+        maps: [],
+        nested_indices: [],
+        debug_id: .None,
+    }
+}
+
+/// Constructs a `SourceMapIndex` from pre-populated sections and embedded maps,
+/// sorting `sections` by `(offset_line, offset_col)`.
+pub fn SourceMapIndex.from_parts(
+    move file: Option<str>,
+    move sections: Vec<SourceMapSection>,
+    move maps: Vec<SourceMap>,
+    move nested_indices: Vec<SourceMapIndex>,
+) -> SourceMapIndex {
+    sections.sort_by_key { s => (s.offset_line.to_u64() << 32u64) | s.offset_col.to_u64() }
+    SourceMapIndex {
+        file: move file,
+        sections: move sections,
+        maps: move maps,
+        nested_indices: move nested_indices,
+        debug_id: .None,
+    }
+}
+
+/// Appends an external (URL-only) section and re-sorts sections by `(offset_line, offset_col)`.
+pub fn SourceMapIndex.add_external_section(
+    mut smi: SourceMapIndex,
+    offset_line: u32,
+    offset_col: u32,
+    move url: Option<str>,
+) {
+    smi.sections.push(SourceMapSection.new(offset_line, offset_col, move url, .None, NO_ID))
+    smi.sections.sort_by_key { s => (s.offset_line.to_u64() << 32u64) | s.offset_col.to_u64() }
+}
+
+/// Appends a regular embedded `SourceMap` section and keeps sections sorted by offset.
+pub fn SourceMapIndex.add_regular_section(
+    mut smi: SourceMapIndex,
+    offset_line: u32,
+    offset_col: u32,
+    move url: Option<str>,
+    move sm: SourceMap,
+) {
+    let idx: u32 = smi.maps.len().to_u32()
+    smi.maps.push(move sm)
+    smi.sections.push(SourceMapSection.new(offset_line, offset_col, move url, .Regular, idx))
+    smi.sections.sort_by_key { s => (s.offset_line.to_u64() << 32u64) | s.offset_col.to_u64() }
+}
+
+/// Appends a nested `SourceMapIndex` section and keeps sections sorted by offset.
+pub fn SourceMapIndex.add_index_section(
+    mut smi: SourceMapIndex,
+    offset_line: u32,
+    offset_col: u32,
+    move url: Option<str>,
+    move nested: SourceMapIndex,
+) {
+    let idx: u32 = smi.nested_indices.len().to_u32()
+    smi.nested_indices.push(move nested)
+    smi.sections.push(SourceMapSection.new(offset_line, offset_col, move url, .Index, idx))
+    smi.sections.sort_by_key { s => (s.offset_line.to_u64() << 32u64) | s.offset_col.to_u64() }
+}
+
+/// Returns the index's generated file name, if present.
+pub fn SourceMapIndex.get_file(smi: SourceMapIndex) -> Option<view str> from { smi } {
+    if smi.file is .Some(f) { .Some(f) } else { .None }
+}
+
+/// Sets the index's generated file name.
+pub fn SourceMapIndex.set_file(mut smi: SourceMapIndex, move value: Option<str>) {
+    smi.file = move value
+}
+
+/// Returns the index's `DebugId`, if present.
+@inline
+pub fn SourceMapIndex.get_debug_id(smi: SourceMapIndex) -> Option<DebugId> {
+    smi.debug_id
+}
+
+/// Sets the index's `DebugId`.
+@inline
+pub fn SourceMapIndex.set_debug_id(mut smi: SourceMapIndex, debug_id: Option<DebugId>) {
+    smi.debug_id = debug_id
+}
+
+/// Returns the number of sections in the index.
+@inline
+pub fn SourceMapIndex.get_section_count(smi: SourceMapIndex) -> u32 {
+    smi.sections.len().to_u32()
+}
+
+/// Finds the section index matching `greatest_lower_bound` on `(offset_line, offset_col)`.
+priv fn lookup_section_index(sections: [SourceMapSection], line: u32, col: u32) -> Option<u64> {
+    let n: u64 = sections.len()
+    if n == 0u64 {
+        return .None
+    }
+    let left: u64 = 0u64
+    let right: u64 = n
+    while left < right {
+        let mid: u64 = left + ((right - left) >> 1u64)
+        let sl: u32 = sections[mid].offset_line
+        let sc: u32 = sections[mid].offset_col
+        if sl < line || (sl == line && sc < col) {
+            left = mid + 1u64
+        } else {
+            right = mid
+        }
+    }
+    if left < n && sections[left].offset_line == line && sections[left].offset_col == col {
+        return .Some(left)
+    }
+    if left == 0u64 {
+        return .None
+    }
+    .Some(left - 1u64)
+}
+
+/// Looks up the closest `Token` in an Indexed Source Map directly without flattening.
+///
+/// Matches `getsentry/rust-sourcemap::SourceMapIndex::lookup_token`: selects the section via
+/// `greatest_lower_bound` on `(offset_line, offset_col)` and queries its embedded map at
+/// `(line - off_line, if line == off_line { col - off_col } else { col })`.
+pub fn SourceMapIndex.lookup_token(smi: SourceMapIndex, line: u32, col: u32) -> Option<Token> from { smi } {
+    let .Some(sidx) = lookup_section_index(smi.sections.view_of(), line, col) else { return .None }
+    let off_line: u32 = smi.sections[sidx].offset_line
+    let off_col: u32 = smi.sections[sidx].offset_col
+    let kind: SectionMapKind = smi.sections[sidx].map_kind
+    let midx: u64 = smi.sections[sidx].map_idx.to_u64()
+    let rel_line: u32 = line - off_line
+    let rel_col: u32 = if line == off_line { col - off_col } else { col }
+    match kind {
+        .None => .None,
+        .Regular => smi.maps[midx].lookup_token(rel_line, rel_col),
+        .Index => smi.nested_indices[midx].lookup_token(rel_line, rel_col),
+    }
+}
+
+/// Resolves an original function name directly against an Indexed Source Map.
+pub fn SourceMapIndex.get_original_function_name(
+    smi: SourceMapIndex,
+    line: u32,
+    col: u32,
+    minified_name: str,
+    sv: SourceView,
+) -> Option<view str> from { smi } {
+    let .Some(sidx) = lookup_section_index(smi.sections.view_of(), line, col) else { return .None }
+    let off_line: u32 = smi.sections[sidx].offset_line
+    let off_col: u32 = smi.sections[sidx].offset_col
+    let kind: SectionMapKind = smi.sections[sidx].map_kind
+    let midx: u64 = smi.sections[sidx].map_idx.to_u64()
+    let rel_line: u32 = line - off_line
+    let rel_col: u32 = if line == off_line { col - off_col } else { col }
+    match kind {
+        .None => .None,
+        .Regular => smi.maps[midx].get_original_function_name(rel_line, rel_col, minified_name, sv),
+        .Index => smi.nested_indices[midx].get_original_function_name(rel_line, rel_col, minified_name, sv),
+    }
+}
+
+/// Helper that appends all sources, names, tokens, and ignore flags of `sm` into `builder`
+/// shifted by `(off_line, off_col)`.
+priv fn flatten_append_map(mut builder: SourceMapBuilder, sm: SourceMap, off_line: u32, off_col: u32) {
+    let num_sources: u64 = sm.sources.len()
+    let src_id_map: Vec<u32> = Vec.with_capacity<u32>(num_sources)
+    let si: u64 = 0u64
+    while si < num_sources {
+        let sname: Option<view str> = if sm.sources[si].name is .Some(sn) { .Some(sn) } else { .None }
+        let scont: Option<view str> = if sm.sources[si].contents is .Some(sc) { .Some(sc) } else { .None }
+        let new_id: u32 = builder.add_source(sname, scont)
+        src_id_map.push(new_id)
+        si += 1u64
+    }
+
+    let num_names: u64 = sm.names.len()
+    let name_id_map: Vec<u32> = Vec.with_capacity<u32>(num_names)
+    let ni: u64 = 0u64
+    while ni < num_names {
+        let new_nid: u32 = builder.add_name(sm.names[ni])
+        name_id_map.push(new_nid)
+        ni += 1u64
+    }
+
+    let ti: u64 = 0u64
+    let tn: u64 = sm.tokens.len()
+    while ti < tn {
+        let tok: RawToken = sm.tokens[ti]
+        let dst_col: u32 = if tok.dst_line == 0u32 {
+            tok.dst_col + off_col
+        } else {
+            tok.dst_col
+        }
+        let dst_line: u32 = tok.dst_line + off_line
+
+        let new_src_id: u32 = if tok.src_id == NO_ID {
+            NO_ID
+        } else if tok.src_id.to_u64() < num_sources {
+            src_id_map[tok.src_id.to_u64()]
+        } else {
+            NO_ID
+        }
+        let new_name_id: u32 = if tok.name_id == NO_ID {
+            NO_ID
+        } else if tok.name_id.to_u64() < num_names {
+            name_id_map[tok.name_id.to_u64()]
+        } else {
+            NO_ID
+        }
+
+        let _ = builder.add_raw(
+            dst_line,
+            dst_col,
+            tok.src_line,
+            tok.src_col,
+            if new_src_id == NO_ID { .None } else { .Some(new_src_id) },
+            if new_name_id == NO_ID { .None } else { .Some(new_name_id) },
+            tok.is_range,
+        )
+
+        if tok.src_id != NO_ID && tok.src_id.to_u64() < num_sources && new_src_id != NO_ID {
+            if sm.sources[tok.src_id.to_u64()].ignored {
+                builder.add_to_ignore_list(new_src_id)
+            }
+        }
+        ti += 1u64
+    }
+}
+
+/// Flattens an Indexed Source Map into a single regular `SourceMap`, adjusting line/column
+/// offsets and remapping `sources`, `sourcesContent`, `names`, and `ignoreList`.
+///
+/// Fails with `SourceMapError.CannotFlatten` if any section lacks an embedded map.
+pub fn SourceMapIndex.flatten(smi: SourceMapIndex) -> SourceMap fails { SourceMapError } {
+    let builder: SourceMapBuilder = SourceMapBuilder.new(if smi.file is .Some(f) { .Some(f.clone()) } else { .None })
+    let i: u64 = 0u64
+    let n: u64 = smi.sections.len()
+    while i < n {
+        let off_line: u32 = smi.sections[i].offset_line
+        let off_col: u32 = smi.sections[i].offset_col
+        let kind: SectionMapKind = smi.sections[i].map_kind
+        let midx: u64 = smi.sections[i].map_idx.to_u64()
+        match kind {
+            .None => fail .CannotFlatten,
+            .Regular => flatten_append_map(mut builder, smi.maps[midx], off_line, off_col),
+            .Index => {
+                let flat: SourceMap = smi.nested_indices[midx].flatten()?
+                flatten_append_map(mut builder, flat, off_line, off_col)
+            },
+        }
+        i += 1u64
+    }
+    builder.into_sourcemap()
+}
+
+/// Flattens an Indexed Source Map and rewrites it with `options`.
+pub fn SourceMapIndex.flatten_and_rewrite(smi: SourceMapIndex, options: RewriteOptions) -> SourceMap fails { SourceMapError } {
+    let flat: SourceMap = smi.flatten()?
+    flat.rewrite(options)
+}
+
+/// Adjusts all sections' `offset_line` by `amount`, returning `false` without mutating
+/// if any addition would overflow `u32`.
+pub fn SourceMapIndex.adjust_sections_offset_rows(mut smi: SourceMapIndex, amount: u32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = smi.sections.len()
+    while i < n {
+        if smi.sections[i].offset_line.to_u64() + amount.to_u64() > std.u32.MAX.to_u64() {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        smi.sections[i].offset_line = smi.sections[i].offset_line + amount
+        i += 1u64
+    }
+    true
+}
+
+/// Discriminant identifying whether a `DecodedMap` holds a regular or indexed source map.
+@derive(Copy, Eq, Show)
+pub enum DecodedMapKind {
+    /// A regular Source Map v3 (`regular` field is populated).
+    Regular
+    /// An Indexed Source Map v3 (`index` field is populated).
+    Index
+}
+
+/// Result of auto-detecting and decoding a source map (`Regular` or `Index`).
+///
+/// Storing the two variants in a tagged struct allows zero-copy borrowed views
+/// (`lookup_token`, `get_file`, `as_regular`, `as_index`) with zero extra heap allocations
+/// for the inactive variant.
+@derive(Eq)
+pub struct DecodedMap {
+    pub kind: DecodedMapKind
+    pub regular: SourceMap
+    pub index: SourceMapIndex
+}
+
+/// Wraps a regular `SourceMap` into a `DecodedMap`.
+pub fn DecodedMap.from_regular(move sm: SourceMap) -> DecodedMap {
+    DecodedMap {
+        kind: .Regular,
+        regular: move sm,
+        index: SourceMapIndex.new(.None),
+    }
+}
+
+/// Wraps a `SourceMapIndex` into a `DecodedMap`.
+pub fn DecodedMap.from_index(move smi: SourceMapIndex) -> DecodedMap {
+    DecodedMap {
+        kind: .Index,
+        regular: SourceMap.new(.None, [], [], []),
+        index: move smi,
+    }
+}
+
+/// Returns true if `dm` is a regular `SourceMap`.
+@inline
+pub fn DecodedMap.is_regular(dm: DecodedMap) -> bool {
+    dm.kind is .Regular
+}
+
+/// Returns true if `dm` is an indexed `SourceMapIndex`.
+@inline
+pub fn DecodedMap.is_index(dm: DecodedMap) -> bool {
+    dm.kind is .Index
+}
+
+/// Consumes `dm` and returns the regular `SourceMap`, failing with `IncompatibleSourceMap` if indexed.
+pub fn DecodedMap.into_regular(move dm: DecodedMap) -> SourceMap fails { SourceMapError } {
+    if dm.kind is .Regular {
+        dm.regular
+    } else {
+        fail .IncompatibleSourceMap
+    }
+}
+
+/// Consumes `dm` and returns the `SourceMapIndex`, failing with `IncompatibleSourceMap` if regular.
+pub fn DecodedMap.into_index(move dm: DecodedMap) -> SourceMapIndex fails { SourceMapError } {
+    if dm.kind is .Index {
+        dm.index
+    } else {
+        fail .IncompatibleSourceMap
+    }
+}
+
+/// Looks up the closest `Token` on either a regular or indexed `DecodedMap`.
+pub fn DecodedMap.lookup_token(dm: DecodedMap, line: u32, col: u32) -> Option<Token> from { dm } {
+    match dm.kind {
+        .Regular => dm.regular.lookup_token(line, col),
+        .Index => dm.index.lookup_token(line, col),
+    }
+}
+
+/// Returns the `DebugId` of the decoded map, if present.
+pub fn DecodedMap.get_debug_id(dm: DecodedMap) -> Option<DebugId> {
+    match dm.kind {
+        .Regular => dm.regular.get_debug_id(),
+        .Index => dm.index.get_debug_id(),
+    }
+}
+
+/// Sets the `DebugId` of the decoded map.
+pub fn DecodedMap.set_debug_id(mut dm: DecodedMap, debug_id: Option<DebugId>) {
+    match dm.kind {
+        .Regular => dm.regular.set_debug_id(debug_id),
+        .Index => dm.index.set_debug_id(debug_id),
+    }
+}
+
+/// Returns the generated `file` name of the decoded map, if present.
+pub fn DecodedMap.get_file(dm: DecodedMap) -> Option<view str> from { dm } {
+    match dm.kind {
+        .Regular => dm.regular.get_file(),
+        .Index => dm.index.get_file(),
+    }
+}
+
+/// Converts a `DecodedMap` into a flat `SourceMap` (flattening an `Index` if necessary).
+pub fn DecodedMap.into_sourcemap(move dm: DecodedMap) -> SourceMap fails { SourceMapError } {
+    match dm.kind {
+        .Regular => dm.regular,
+        .Index => dm.index.flatten()?,
+    }
+}
+
+// --- Path utilities (port of rust-sourcemap utils.rs) ---
+
+priv fn is_abs_path(s: str) -> bool {
+    if s.starts_with("/") {
+        return true
+    }
+    if s.len() > 3u64 {
+        let b0: u8 = s.byte(0u64)
+        let b1: u8 = s.byte(1u64)
+        let b2: u8 = s.byte(2u64)
+        if b1 == 58u8 && (b2 == 47u8 || b2 == 92u8) {
+            if (b0 >= 97u8 && b0 <= 122u8) || (b0 >= 65u8 && b0 <= 90u8) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn split_path_segments(path: str) -> Vec<view str> from { path } {
+    let rv: Vec<view str> = []
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = path.len()
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            let seg: view str = path[last..i]
+            rv.push(seg)
+            last = i
+        }
+        i += 1u64
+    }
+    if last < n {
+        let tail: view str = path[last..n]
+        rv.push(tail)
+    }
+    rv
+}
+
+/// Finds the longest common directory prefix among absolute paths in `paths`.
+pub fn find_common_prefix(paths: [str]) -> Option<str> {
+    let items: Vec<Vec<view str>> = []
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if is_abs_path(paths[i]) {
+            items.push(split_path_segments(paths[i]))
+        }
+        i += 1u64
+    }
+    if items.is_empty() {
+        return .None
+    }
+    let min_idx: u64 = 0u64
+    let min_len: u64 = items[0].len()
+    let k: u64 = 1u64
+    while k < items.len() {
+        if items[k].len() < min_len {
+            min_len = items[k].len()
+            min_idx = k
+        }
+        k += 1u64
+    }
+
+    let common_count: u64 = min_len
+    let s: u64 = 0u64
+    while s < items.len() {
+        let matched: u64 = 0u64
+        while matched < common_count && matched < items[s].len() {
+            if items[s][matched] != items[min_idx][matched] {
+                break
+            }
+            matched += 1u64
+        }
+        if matched < common_count {
+            common_count = matched
+        }
+        s += 1u64
+    }
+    if common_count == 0u64 {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: u64 = 0u64
+    while c < common_count {
+        out.push_str(items[min_idx][c])
+        c += 1u64
+    }
+    let rv: str = out.into_str() ?? ""
+    if rv.is_empty() || rv == "/" {
+        .None
+    } else {
+        .Some(move rv)
+    }
+}
+
+priv fn split_non_empty_slash(path: str) -> Vec<view str> from { path } {
+    let rv: Vec<view str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = path.len()
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i > start {
+                let seg: view str = path[start..i]
+                rv.push(seg)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let tail: view str = path[start..n]
+        rv.push(tail)
+    }
+    rv
+}
+
+/// Computes the relative path from `base` (e.g., `/foo/bar/baz.js`) to `target` (e.g., `/foo/baz.map`).
+pub fn make_relative_path(base: str, target: str) -> str {
+    let target_parts: Vec<view str> = split_non_empty_slash(target)
+    let base_parts: Vec<view str> = split_non_empty_slash(base)
+    if !base_parts.is_empty() {
+        let _ = base_parts.pop() ?? ""
+    }
+    let prefix: u64 = 0u64
+    let lim: u64 = if base_parts.len() < target_parts.len() { base_parts.len() } else { target_parts.len() }
+    while prefix < lim {
+        if base_parts[prefix] != target_parts[prefix] {
+            break
+        }
+        prefix += 1u64
+    }
+    let up: u64 = base_parts.len() - prefix
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let u: u64 = 0u64
+    while u < up {
+        out.push_str("../")
+        u += 1u64
+    }
+    let t: u64 = prefix
+    while t < target_parts.len() {
+        if t > prefix {
+            out.push_byte(47u8)
+        }
+        out.push_str(target_parts[t])
+        t += 1u64
+    }
+    if out.is_empty() {
+        "."
+    } else {
+        out.into_str() ?? "."
+    }
+}

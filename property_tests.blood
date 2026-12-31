@@ -1,0 +1,162 @@
+/// Property-based and zero-trap fuzz tests using `std.Tape` for VLQ codecs,
+/// `SourceMapBuilder` -> JSON -> `SourceMap.from_slice` round-trips, `lookup_token`
+/// oracle equivalence, and malformed input robustness.
+namespace sourcemap
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let mode: u64 = t.pick(4u64)
+    if mode == 0u64 {
+        t.pick(64u64)
+    } else if mode == 1u64 {
+        t.pick(65536u64)
+    } else if mode == 2u64 {
+        t.pick(0x1_0000_0000u64)
+    } else {
+        let hi: u64 = t.pick(0x1_0000_0000u64)
+        let lo: u64 = t.pick(0x1_0000_0000u64)
+        (hi << 32u64) | lo
+    }
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+/// Linear reference oracle implementing `greatest_lower_bound` over sorted `RawToken`s.
+priv fn oracle_lookup_index(tokens: [RawToken], line: u32, col: u32) -> Option<u64> {
+    let n: u64 = tokens.len()
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let t: RawToken = tokens[i]
+        if t.dst_line == line && t.dst_col == col {
+            // Exact match returns the FIRST token with `(line, col)`
+            return .Some(i)
+        }
+        if t.dst_line < line || (t.dst_line == line && t.dst_col < col) {
+            best = .Some(i)
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    best
+}
+
+test "prop_vlq_i64_and_i32_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 16] = [0u8; 16]
+    for _ in 0u64..48u64 {
+        let v64: i64 = draw_u64(mut t).to_i64()
+        let w: u64 = encode_vlq_i64_into(v64, mut buf, 0u64)?
+        let d64: VlqDecoded = decode_vlq_i64(buf[0u64..w], 0u64)?
+        assert d64.value == v64
+        assert d64.next == w
+
+        let v32: i32 = t.pick(0x1_0000_0000u64).to_i32()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        push_vlq_i32(mut out, v32)
+        let d32: VlqDecoded32 = decode_vlq_i32(out.view_of(), 0u64)?
+        assert d32.value == v32
+        assert d32.next == out.len()
+    }
+}
+
+test "prop_builder_json_roundtrip_and_lookup_oracle" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..10u64 {
+        let b: SourceMapBuilder = SourceMapBuilder.new(.Some("bundle.js"))
+        let n_src: u64 = 1u64 + t.pick(4u64)
+        let s: u64 = 0u64
+        while s < n_src {
+            let sname: str = "src/file_${s}.ts"
+            let sid: u32 = b.add_source(.Some(sname), .Some("line0\nline1\nline2"))
+            if t.pick(3u64) == 0u64 {
+                b.add_to_ignore_list(sid)
+            }
+            s += 1u64
+        }
+        let n_names: u64 = 1u64 + t.pick(6u64)
+        let ni: u64 = 0u64
+        while ni < n_names {
+            let nstr: str = "sym_${ni}"
+            let _ = b.add_name(nstr)
+            ni += 1u64
+        }
+        if t.pick(2u64) == 1u64 {
+            b.set_debug_id(.Some(DebugId { hi: draw_u64(mut t), lo: draw_u64(mut t) }))
+        }
+
+        let n_tok: u64 = t.pick(28u64)
+        let ti: u64 = 0u64
+        while ti < n_tok {
+            let dl: u32 = t.pick(8u64).to_u32()
+            let dc: u32 = t.pick(40u64).to_u32()
+            let unmapped: bool = t.pick(6u64) == 0u64
+            if unmapped {
+                let _ = b.add_raw(dl, dc, NO_ID, NO_ID, .None, .None, false)
+            } else {
+                let sid: u32 = t.pick(n_src).to_u32()
+                let sl: u32 = t.pick(100u64).to_u32()
+                let sc: u32 = t.pick(80u64).to_u32()
+                let has_n: bool = t.pick(2u64) == 1u64
+                let nid: Option<u32> = if has_n { .Some(t.pick(n_names).to_u32()) } else { .None }
+                let is_rng: bool = t.pick(8u64) == 0u64
+                let _ = b.add_raw(dl, dc, sl, sc, .Some(sid), nid, is_rng)
+            }
+            ti += 1u64
+        }
+
+        let sm1: SourceMap = b.into_sourcemap()
+        let json: Vec<u8> = sm1.to_json_bytes()
+        let sm2: SourceMap = SourceMap.from_slice(json.view_of())?
+
+        assert sm2.get_file() == sm1.get_file()
+        assert sm2.get_debug_id() == sm1.get_debug_id()
+        assert sm2.ignore_list() == sm1.ignore_list()
+        assert sm2.get_source_count() == sm1.get_source_count()
+        assert sm2.get_name_count() == sm1.get_name_count()
+
+        // Every lookup on sm2 must agree 100% with the linear greatest_lower_bound oracle
+        for _ in 0u64..20u64 {
+            let ql: u32 = t.pick(10u64).to_u32()
+            let qc: u32 = t.pick(45u64).to_u32()
+            let fast_idx: Option<u64> = sm2.lookup_token_index(ql, qc)
+            let slow_idx: Option<u64> = oracle_lookup_index(sm2.tokens.view_of(), ql, qc)
+            assert fast_idx == slow_idx
+        }
+    }
+}
+
+test "fuzz_malformed_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let checked: u64 = 0u64
+    for _ in 0u64..32u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 96u64)
+        let slice: [u8] = raw.view_of()
+
+        let r1: Result<DecodedMap, SourceMapError> = try decode_slice(slice)
+        let r2: Result<VlqDecoded, SourceMapError> = try decode_vlq_i64(slice, 0u64)
+        let r3: Result<VlqDecoded32, SourceMapError> = try decode_vlq_i32(slice, 0u64)
+        let r4: Result<DebugId, SourceMapError> = try DebugId.parse_bytes(slice)
+        let r5: Result<Option<SourceMapRef>, SourceMapError> = try locate_sourcemap_reference(slice)
+        let _is_sm: bool = is_sourcemap_slice(slice)
+
+        if (r1.is_ok() || r1.is_err())
+            && (r2.is_ok() || r2.is_err())
+            && (r3.is_ok() || r3.is_err())
+            && (r4.is_ok() || r4.is_err())
+            && (r5.is_ok() || r5.is_err())
+        {
+            checked += 1u64
+        }
+    }
+    assert checked == 32u64
+}

@@ -1,0 +1,346 @@
+/// Canonical JSON + delta-encoded Base64 VLQ serializer for `SourceMap`, `SourceMapIndex`,
+/// and `DecodedMap`, matching `getsentry/rust-sourcemap`'s wire layout and field ordering.
+namespace sourcemap
+
+/// Encodes the delta-encoded Base64 VLQ `mappings` string directly into `out`.
+pub fn write_mappings(sm: SourceMap, mut out: std.bytes.Bytes) {
+    let prev_dst_line: u32 = 0u32
+    let prev_dst_col: u32 = 0u32
+    let prev_src_line: u32 = 0u32
+    let prev_src_col: u32 = 0u32
+    let prev_src_id: u32 = 0u32
+    let prev_name_id: u32 = 0u32
+
+    let i: u64 = 0u64
+    let n: u64 = sm.tokens.len()
+    while i < n {
+        let tok: RawToken = sm.tokens[i]
+        if tok.dst_line != prev_dst_line {
+            prev_dst_col = 0u32
+            while prev_dst_line < tok.dst_line {
+                out.push_byte(59u8)
+                prev_dst_line += 1u32
+            }
+        } else if i > 0u64 {
+            if tok == sm.tokens[i - 1u64] {
+                i += 1u64
+                continue
+            }
+            out.push_byte(44u8)
+        }
+
+        let d_col: i32 = (tok.dst_col.to_i64() - prev_dst_col.to_i64()).to_i32()
+        push_vlq_i32(mut out, d_col)
+        prev_dst_col = tok.dst_col
+
+        if tok.src_id != NO_ID {
+            let d_src: i32 = (tok.src_id.to_i64() - prev_src_id.to_i64()).to_i32()
+            push_vlq_i32(mut out, d_src)
+            prev_src_id = tok.src_id
+
+            let d_sl: i32 = (tok.src_line.to_i64() - prev_src_line.to_i64()).to_i32()
+            push_vlq_i32(mut out, d_sl)
+            prev_src_line = tok.src_line
+
+            let d_sc: i32 = (tok.src_col.to_i64() - prev_src_col.to_i64()).to_i32()
+            push_vlq_i32(mut out, d_sc)
+            prev_src_col = tok.src_col
+
+            if tok.name_id != NO_ID {
+                let d_name: i32 = (tok.name_id.to_i64() - prev_name_id.to_i64()).to_i32()
+                push_vlq_i32(mut out, d_name)
+                prev_name_id = tok.name_id
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Encodes one line's range-mapping bitfield into 6-bit Base64 LSB-first characters.
+priv fn encode_rmi_line(mut out: std.bytes.Bytes, bits: [bool]) {
+    let last_set: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < bits.len() {
+        if bits[i] {
+            last_set = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        return
+    }
+    let total: u64 = last_set + 1u64
+    let pos: u64 = 0u64
+    while pos < total {
+        let digit: u64 = 0u64
+        let bit: u64 = 0u64
+        while bit < 6u64 && pos + bit < total {
+            if bits[pos + bit] {
+                digit = digit | (1u64 << bit)
+            }
+            bit += 1u64
+        }
+        out.push_byte(B64_ENCODE[digit])
+        pos += 6u64
+    }
+}
+
+/// Serializes `rangeMappings` if at least one token in `sm` has `is_range == true`.
+priv fn serialize_range_mappings(sm: SourceMap) -> Option<str> {
+    let has_any: bool = false
+    let k: u64 = 0u64
+    let n: u64 = sm.tokens.len()
+    while k < n {
+        if sm.tokens[k].is_range {
+            has_any = true
+            break
+        }
+        k += 1u64
+    }
+    if !has_any {
+        return .None
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_line: u32 = 0u32
+    let line_bits: Vec<bool> = []
+    let had_in_line: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let tok: RawToken = sm.tokens[i]
+        if tok.dst_line != prev_line {
+            if had_in_line {
+                encode_rmi_line(mut out, line_bits.view_of())
+            }
+            line_bits.clear()
+            had_in_line = false
+            while prev_line < tok.dst_line {
+                out.push_byte(59u8)
+                prev_line += 1u32
+            }
+        } else if i > 0u64 && tok == sm.tokens[i - 1u64] {
+            i += 1u64
+            continue
+        }
+        line_bits.push(tok.is_range)
+        if tok.is_range {
+            had_in_line = true
+        }
+        i += 1u64
+    }
+    if had_in_line {
+        encode_rmi_line(mut out, line_bits.view_of())
+    }
+    .Some(out.into_str() ?? "")
+}
+
+/// Serializes a regular `SourceMap` as valid ECMA-426 JSON into `out`.
+pub fn SourceMap.to_writer(sm: SourceMap, mut out: std.bytes.Bytes) {
+    out.push_str("{\"version\":3")
+
+    if sm.file is .Some(f) {
+        out.push_str(",\"file\":")
+        std.json.push_str(mut out, f)
+    }
+
+    // "sources":[...]
+    out.push_str(",\"sources\":[")
+    let have_contents: bool = false
+    let have_ignored: bool = false
+    let si: u64 = 0u64
+    let sn: u64 = sm.sources.len()
+    while si < sn {
+        if si > 0u64 {
+            out.push_byte(44u8)
+        }
+        if sm.sources[si].original_name is .Some(orig) {
+            std.json.push_str(mut out, orig)
+        } else {
+            out.push_str("null")
+        }
+        if sm.sources[si].contents.is_some() {
+            have_contents = true
+        }
+        if sm.sources[si].ignored {
+            have_ignored = true
+        }
+        si += 1u64
+    }
+    out.push_byte(93u8)
+
+    if sm.source_root is .Some(sr) {
+        out.push_str(",\"sourceRoot\":")
+        std.json.push_str(mut out, sr)
+    }
+
+    if have_contents {
+        out.push_str(",\"sourcesContent\":[")
+        let ci: u64 = 0u64
+        while ci < sn {
+            if ci > 0u64 {
+                out.push_byte(44u8)
+            }
+            if sm.sources[ci].contents is .Some(c) {
+                std.json.push_str(mut out, c)
+            } else {
+                out.push_str("null")
+            }
+            ci += 1u64
+        }
+        out.push_byte(93u8)
+    }
+
+    // "names":[...]
+    out.push_str(",\"names\":[")
+    let ni: u64 = 0u64
+    let nn: u64 = sm.names.len()
+    while ni < nn {
+        if ni > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, sm.names[ni])
+        ni += 1u64
+    }
+    out.push_byte(93u8)
+
+    if serialize_range_mappings(sm) is .Some(rmi) {
+        out.push_str(",\"rangeMappings\":\"")
+        out.push_str(rmi)
+        out.push_byte(34u8)
+    }
+
+    // "mappings":"..."
+    out.push_str(",\"mappings\":\"")
+    write_mappings(sm, mut out)
+    out.push_byte(34u8)
+
+    if have_ignored {
+        out.push_str(",\"ignoreList\":[")
+        let first_ig: bool = true
+        let gi: u64 = 0u64
+        while gi < sn {
+            if sm.sources[gi].ignored {
+                if !first_ig {
+                    out.push_byte(44u8)
+                }
+                out.push_u64(gi)
+                first_ig = false
+            }
+            gi += 1u64
+        }
+        out.push_byte(93u8)
+    }
+
+    if sm.debug_id is .Some(did) {
+        out.push_str(",\"debugId\":\"")
+        did.push_text(mut out)
+        out.push_byte(34u8)
+    }
+
+    out.push_byte(125u8)
+}
+
+/// Serializes `sm` into a newly allocated JSON byte vector.
+pub fn SourceMap.to_json_bytes(sm: SourceMap) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sm.tokens.len() * 6u64 + 128u64)
+    sm.to_writer(mut out)
+    out.into_vec()
+}
+
+/// Serializes `sm` into an owned JSON string.
+pub fn SourceMap.to_json_str(sm: SourceMap) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sm.tokens.len() * 6u64 + 128u64)
+    sm.to_writer(mut out)
+    out.into_str() ?? ""
+}
+
+/// Encodes `sm` as a `data:application/json;charset=utf-8;base64,...` data URL.
+pub fn SourceMap.to_data_url(sm: SourceMap) -> str {
+    let json_bytes: Vec<u8> = sm.to_json_bytes()
+    let b64: str = std.enc.base64_str(json_bytes.view_of(), .Standard)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(43u64 + b64.len())
+    out.push_str("data:application/json;charset=utf-8;base64,")
+    out.push_str(b64)
+    out.into_str() ?? ""
+}
+
+/// Serializes an Indexed Source Map (`SourceMapIndex`) into `out`.
+pub fn SourceMapIndex.to_writer(smi: SourceMapIndex, mut out: std.bytes.Bytes) {
+    out.push_str("{\"version\":3")
+    if smi.file is .Some(f) {
+        out.push_str(",\"file\":")
+        std.json.push_str(mut out, f)
+    }
+    out.push_str(",\"sections\":[")
+    let i: u64 = 0u64
+    let n: u64 = smi.sections.len()
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"offset\":{\"line\":")
+        out.push_u64(smi.sections[i].offset_line.to_u64())
+        out.push_str(",\"column\":")
+        out.push_u64(smi.sections[i].offset_col.to_u64())
+        out.push_byte(125u8)
+        if smi.sections[i].url is .Some(u) {
+            out.push_str(",\"url\":")
+            std.json.push_str(mut out, u)
+        }
+        let kind: SectionMapKind = smi.sections[i].map_kind
+        let midx: u64 = smi.sections[i].map_idx.to_u64()
+        match kind {
+            .None => (),
+            .Regular => {
+                out.push_str(",\"map\":")
+                smi.maps[midx].to_writer(mut out)
+            },
+            .Index => {
+                out.push_str(",\"map\":")
+                smi.nested_indices[midx].to_writer(mut out)
+            },
+        }
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_byte(93u8)
+
+    if smi.debug_id is .Some(did) {
+        out.push_str(",\"debugId\":\"")
+        did.push_text(mut out)
+        out.push_byte(34u8)
+    }
+    out.push_byte(125u8)
+}
+
+/// Serializes `smi` into a JSON byte vector.
+pub fn SourceMapIndex.to_json_bytes(smi: SourceMapIndex) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    smi.to_writer(mut out)
+    out.into_vec()
+}
+
+/// Serializes `smi` into an owned JSON string.
+pub fn SourceMapIndex.to_json_str(smi: SourceMapIndex) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    smi.to_writer(mut out)
+    out.into_str() ?? ""
+}
+
+/// Serializes a `DecodedMap` (`Regular` or `Index`) into `out`.
+pub fn DecodedMap.to_writer(dm: DecodedMap, mut out: std.bytes.Bytes) {
+    match dm.kind {
+        .Regular => dm.regular.to_writer(mut out),
+        .Index => dm.index.to_writer(mut out),
+    }
+}
+
+/// Serializes a `DecodedMap` into a JSON byte vector.
+pub fn DecodedMap.to_json_bytes(dm: DecodedMap) -> Vec<u8> {
+    match dm.kind {
+        .Regular => dm.regular.to_json_bytes(),
+        .Index => dm.index.to_json_bytes(),
+    }
+}
