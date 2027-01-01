@@ -1,0 +1,29 @@
+# sourcemap (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) ECMA-426 Source Map v3 & Indexed Source Map (sections/flatten) parser, zero-alloc Base64 VLQ codec, O(1)+O(log K) lookup_token, SourceView & Builder
+
+- Version: v0.1.0
+- Package name: sourcemap
+- Install: `blood pkg add github:Blood-Libs/sourcemap@v0.1.0`
+- License: BSD-3-Clause
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/sourcemap
+- Docs: https://blood-libs.github.io/sourcemap/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.404 ms vs Rust 0.497 ms (1.23x Rust/Blood)
+- WASM32: Blood 0.568 ms vs Rust 0.728 ms
+- Native ELF: Blood 260.1 KiB vs Rust 462.9 KiB (-44%)
+- Peak RSS: Blood 2708 KiB vs Rust 2984 KiB (-9%)
+
+## Modules (8 source files, 5208 LOC, 30 pub fn)
+- `builder.blood` (313 LOC, 0 pub fn, 2 pub types)
+- `debug_id.blood` (107 LOC, 0 pub fn, 1 pub types)
+- `decoder.blood` (1314 LOC, 5 pub fn, 0 pub types)
+- `encoder.blood` (346 LOC, 1 pub fn, 0 pub types)
+- `error.blood` (53 LOC, 0 pub fn, 1 pub types)
+- `sourceview.blood` (331 LOC, 4 pub fn, 1 pub types)
+- `types.blood` (1460 LOC, 5 pub fn, 12 pub types)
+- `vlq.blood` (386 LOC, 15 pub fn, 7 pub types)
