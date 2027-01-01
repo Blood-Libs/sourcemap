@@ -27,3 +27,6 @@
 - `sourceview.blood` (331 LOC, 4 pub fn, 1 pub types)
 - `types.blood` (1460 LOC, 5 pub fn, 12 pub types)
 - `vlq.blood` (386 LOC, 15 pub fn, 7 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
